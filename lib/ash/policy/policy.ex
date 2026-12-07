@@ -719,13 +719,11 @@ defmodule Ash.Policy.Policy do
   def fetch_fact(_facts, {Check.Static, opts}), do: {:ok, opts[:result]}
 
   def fetch_fact(facts, {mod, opts}) do
+    opts = fact_opts(opts)
+
     Enum.find_value(facts, fn
-      {{fact_mod, fact_opts}, result} ->
-        if mod == fact_mod &&
-             Keyword.drop(fact_opts, [:access_type, :ash_field_policy?]) ==
-               Keyword.drop(opts, [:access_type, :ash_field_policy?]) do
-          {:ok, result}
-        end
+      {{^mod, fact_opts}, result} ->
+        if fact_opts(fact_opts) == opts, do: {:ok, result}
 
       _ ->
         nil
@@ -741,6 +739,9 @@ defmodule Ash.Policy.Policy do
         value
     end
   end
+
+  # A check's options as facts compare them: how it is applied doesn't change its answer.
+  defp fact_opts(opts), do: Keyword.drop(opts, [:access_type, :ash_field_policy?])
 
   @spec condition_expression(policy :: t() | FieldPolicy.t()) :: Expression.t(Check.ref())
   defp condition_expression(%{condition: condition}) do
