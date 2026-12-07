@@ -2544,9 +2544,9 @@ defmodule Ash.Type do
   end
 
   defp ash_type_module?(module) do
-    module.ash_type?()
-  rescue
-    _ -> false
+    match?({:module, _}, Code.ensure_compiled(module)) and
+      function_exported?(module, :ash_type?, 0) and
+      module.ash_type?()
   end
 
   @deprecated "Use Ash.Expr.determine_types/4 instead"
