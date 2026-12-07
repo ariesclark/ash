@@ -802,16 +802,13 @@ defmodule Ash.Actions.Helpers do
   end
 
   defp runtime_attributes(query, true) do
-    case query.select do
-      nil ->
-        Ash.Resource.Info.attributes(query.resource)
+    names = Ash.Resource.Info.attribute_names_cast_at_runtime(query.resource)
 
-      select ->
-        Enum.map(select, &Ash.Resource.Info.attribute(query.resource, &1))
+    case query.select do
+      nil -> names
+      select -> Enum.filter(select, &(&1 in names))
     end
-    |> Enum.reject(fn %{type: type, constraints: constraints} ->
-      Ash.Type.cast_in_query?(type, constraints)
-    end)
+    |> Enum.map(&Ash.Resource.Info.attribute(query.resource, &1))
   end
 
   defp runtime_attributes(_, _), do: []

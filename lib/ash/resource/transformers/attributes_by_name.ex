@@ -77,6 +77,16 @@ defmodule Ash.Resource.Transformers.AttributesByName do
       |> Enum.map(& &1.name)
       |> MapSet.new()
 
+    loadable_attribute_names =
+      attributes
+      |> Enum.filter(&Ash.Type.can_load?(&1.type, &1.constraints))
+      |> Enum.map(& &1.name)
+
+    attribute_names_cast_at_runtime =
+      attributes
+      |> Enum.reject(&Ash.Type.cast_in_query?(&1.type, &1.constraints))
+      |> Enum.map(& &1.name)
+
     {:ok,
      persist(
        dsl_state,
@@ -92,7 +102,9 @@ defmodule Ash.Resource.Transformers.AttributesByName do
          update_attributes_with_non_matching_lazy_defaults:
            update_attributes_with_non_matching_lazy_defaults,
          update_attributes_with_matching_defaults: update_attributes_with_matching_defaults,
-         always_selected_attribute_names: always_selected_attribute_names
+         always_selected_attribute_names: always_selected_attribute_names,
+         loadable_attribute_names: loadable_attribute_names,
+         attribute_names_cast_at_runtime: attribute_names_cast_at_runtime
        }
      )}
   end

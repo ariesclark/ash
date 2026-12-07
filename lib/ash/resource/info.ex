@@ -999,6 +999,18 @@ defmodule Ash.Resource.Info do
     Extension.get_persisted(resource, :selected_by_default_attribute_names)
   end
 
+  @doc "Returns the names of the attributes whose type can load, in the order they are defined"
+  @spec loadable_attribute_names(Spark.Dsl.t() | Ash.Resource.t()) :: [atom]
+  def loadable_attribute_names(resource) do
+    Extension.get_persisted(resource, :loadable_attribute_names)
+  end
+
+  @doc "Returns the names of the attributes whose type is not cast in the query, in the order they are defined"
+  @spec attribute_names_cast_at_runtime(Spark.Dsl.t() | Ash.Resource.t()) :: [atom]
+  def attribute_names_cast_at_runtime(resource) do
+    Extension.get_persisted(resource, :attribute_names_cast_at_runtime)
+  end
+
   @doc "Returns all attributes, aggregates, calculations and relationships of a resource"
   @spec fields(
           Spark.Dsl.t() | Ash.Resource.t(),

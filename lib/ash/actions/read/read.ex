@@ -1254,11 +1254,8 @@ defmodule Ash.Actions.Read do
     # This matches what load_through_attributes does dynamically.
     attribute_load_through =
       resource
-      |> Ash.Resource.Info.attributes()
-      |> Enum.filter(fn %{name: name, type: type, constraints: constraints} ->
-        Ash.Type.can_load?(type, constraints) && (is_nil(query.select) || name in query.select)
-      end)
-      |> Enum.map(& &1.name)
+      |> Ash.Resource.Info.loadable_attribute_names()
+      |> Enum.filter(&(is_nil(query.select) || &1 in query.select))
       |> Enum.reduce(query.load_through[:attribute] || %{}, fn name, acc ->
         Map.put_new(acc, name, [])
       end)
@@ -2222,11 +2219,8 @@ defmodule Ash.Actions.Read do
          attrs? \\ true
        ) do
     query.resource
-    |> Ash.Resource.Info.attributes()
-    |> Enum.filter(fn %{name: name, type: type, constraints: constraints} ->
-      Ash.Type.can_load?(type, constraints) && (is_nil(query.select) || name in query.select)
-    end)
-    |> Enum.map(& &1.name)
+    |> Ash.Resource.Info.loadable_attribute_names()
+    |> Enum.filter(&(is_nil(query.select) || &1 in query.select))
     |> Enum.reduce(query.load_through, fn name, load_through ->
       Map.update(load_through, :attribute, %{name => []}, &Map.put_new(&1, name, []))
     end)
