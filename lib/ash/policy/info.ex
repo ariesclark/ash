@@ -213,7 +213,17 @@ defmodule Ash.Policy.Info do
     end
   end
 
+  # `Ash.Policy.Authorizer.Transformers.CachePolicyExpressions` persists the policies with
+  # their expressions; they are built here only for the DSL state before it runs.
   defp do_policies(resource) do
+    case Extension.get_persisted(resource, :policy_expression_cache) ||
+           Extension.get_persisted(resource, :domain_policy_expression) do
+      %{policies: policies} -> policies
+      nil -> build_policies(resource)
+    end
+  end
+
+  defp build_policies(resource) do
     resource
     |> Extension.get_entities([:policies])
     |> flatten_groups()
