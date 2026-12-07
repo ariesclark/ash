@@ -5998,13 +5998,10 @@ defmodule Ash.Filter do
     end
   end
 
-  defp exists_invalid_path?(path) when is_list(path) do
-    operators =
-      Ash.Query.Operator.operator_symbols()
-      |> Kernel.++([:and, :or, :not])
-      |> MapSet.new()
+  @operator_names MapSet.new(Ash.Query.Operator.operator_symbols() ++ [:and, :or, :not])
 
-    Enum.any?(path, &MapSet.member?(operators, &1))
+  defp exists_invalid_path?(path) when is_list(path) do
+    Enum.any?(path, &MapSet.member?(@operator_names, &1))
   end
 
   defp exists_invalid_syntax_error(%Ash.Query.Exists{} = exists, resource) do
