@@ -576,7 +576,7 @@ defmodule Ash.Actions.Read do
          source_fields,
          opts
        ) do
-    with {:ok, %{valid?: true} = query} <- handle_multitenancy(query),
+    with {:ok, %{valid?: true} = query} <- handle_multitenancy(query, calculations?: false),
          query <- add_select_if_none_exists(query),
          pre_authorization_query <- query,
          :ok <- validate_sort_input(query, opts),
@@ -665,6 +665,7 @@ defmodule Ash.Actions.Read do
                    ),
                  {:ok, data_layer_calculations} <-
                    hydrate_calculations(query, calculations_in_query),
+                 :ok <- require_calculation_aggregate_tenants(query, data_layer_calculations),
                  {:ok, query} <- hydrate_aggregates(query),
                  {:ok, query} <-
                    hydrate_sort(
@@ -820,7 +821,7 @@ defmodule Ash.Actions.Read do
        ) do
     initial_query = query
 
-    with {:ok, %{valid?: true} = query} <- handle_multitenancy(query),
+    with {:ok, %{valid?: true} = query} <- handle_multitenancy(query, calculations?: false),
          query <- add_select_if_none_exists(query),
          pre_authorization_query <- query,
          :ok <- validate_sort_input(query, opts),
@@ -863,6 +864,7 @@ defmodule Ash.Actions.Read do
              source_fields
            ),
          {:ok, data_layer_calculations} <- hydrate_calculations(query, calculations_in_query),
+         :ok <- require_calculation_aggregate_tenants(query, data_layer_calculations),
          {:ok, query} <- hydrate_aggregates(query),
          {:ok, query} <-
            hydrate_sort(
@@ -1661,12 +1663,13 @@ defmodule Ash.Actions.Read do
              |> Ash.Query.select(must_be_reselected)
              |> Ash.DataLayer.Simple.set_data(initial_data)
              |> Ash.Query.do_filter(filter),
-           {:ok, %{valid?: true} = query} <- handle_multitenancy(query),
+           {:ok, %{valid?: true} = query} <- handle_multitenancy(query, calculations?: false),
            {:ok, data_layer_calculations} <-
              hydrate_calculations(
                query,
                calculations_in_query
              ),
+           :ok <- require_calculation_aggregate_tenants(query, data_layer_calculations),
            {:ok, query} <- hydrate_aggregates(query),
            {:ok, relationship_path_filters} <-
              Ash.Filter.relationship_filters(
@@ -2829,12 +2832,12 @@ defmodule Ash.Actions.Read do
   end
 
   @doc false
-  def handle_multitenancy(query), do: handle_multitenancy(query, nil)
+  def handle_multitenancy(query, opts \\ []), do: handle_multitenancy(query, nil, opts)
 
   # `source_query` is the query that is being read, when `query` is one handled on the way to
   # it, such as an aggregate's. What that query uses is handled for the read, so the read's
   # `:bypass_all` covers it. It is `nil` when `query` is the query being read.
-  defp handle_multitenancy(query, source_query) do
+  defp handle_multitenancy(query, source_query, opts) do
     action_multitenancy =
       get_shared_multitenancy(query) || get_action(query.resource, query.action).multitenancy
 
@@ -2858,7 +2861,7 @@ defmodule Ash.Actions.Read do
         {:ok, query}
     end
     |> case do
-      {:ok, query} -> handle_aggregate_multitenancy(query, source_query || query)
+      {:ok, query} -> handle_aggregate_multitenancy(query, source_query || query, opts)
       other -> other
     end
   end
@@ -2953,7 +2956,7 @@ defmodule Ash.Actions.Read do
     end
   end
 
-  defp handle_aggregate_multitenancy(query, source_query) do
+  defp handle_aggregate_multitenancy(query, source_query, opts) do
     query.aggregates
     |> Enum.reduce_while({:ok, %{}}, fn {key, aggregate}, {:ok, acc} ->
       case aggregate_query_for_tenant(aggregate, query.tenant, source_query) do
@@ -2968,7 +2971,8 @@ defmodule Ash.Actions.Read do
             {key, apply_calculation_tenant(calculation)}
           end)
 
-        with :ok <- require_referenced_aggregate_tenants(query, source_query) do
+        with :ok <-
+               require_referenced_aggregate_tenants(query, source_query, opts) do
           {:ok, %{query | aggregates: aggregates, calculations: calculations}}
         end
 
@@ -2985,7 +2989,7 @@ defmodule Ash.Actions.Read do
 
     with :ok <- validate_aggregate_multitenancy(aggregate),
          {:ok, %{valid?: true} = aggregate_query} <-
-           handle_multitenancy(aggregate_query, source_query),
+           handle_multitenancy(aggregate_query, source_query, []),
          :ok <- require_field_tenant(aggregate, aggregate_query, source_query) do
       {:ok, aggregate_query}
     else
@@ -2995,14 +2999,34 @@ defmodule Ash.Actions.Read do
   end
 
   # The aggregates that `query` filters or sorts on, and those in its calculations, are not among
-  # its loaded aggregates.
-  defp require_referenced_aggregate_tenants(query, source_query) do
+  # its loaded aggregates. A read hydrates the calculations it runs in the data layer anyway, so it
+  # passes `calculations?: false` and requires theirs from the hydrated expressions
+  # (`require_calculation_aggregate_tenants/2`) rather than expanding each one twice.
+  defp require_referenced_aggregate_tenants(query, source_query, opts \\ []) do
     if bypass_all?([source_query, query]) do
       :ok
     else
       query
-      |> referenced_aggregates(source_query)
+      |> referenced_aggregates(source_query, Keyword.get(opts, :calculations?, true))
       |> require_aggregate_tenants(query.tenant, source_query)
+    end
+  end
+
+  # The aggregates in the calculations a read runs in the data layer, from the expressions
+  # `hydrate_calculations/2` expanded, each with the path from the calculation to it.
+  defp require_calculation_aggregate_tenants(query, hydrated_calculations) do
+    if bypass_all?([query]) do
+      :ok
+    else
+      hydrated_calculations
+      |> Enum.flat_map(fn {calculation, expression} ->
+        name = calculation.calc_name || calculation.name
+
+        expression
+        |> Ash.Filter.used_aggregates(:*)
+        |> Enum.map(&{[name, &1.name], {:ok, &1}})
+      end)
+      |> require_aggregate_tenants(query.tenant, query)
     end
   end
 
@@ -3019,7 +3043,7 @@ defmodule Ash.Actions.Read do
     end)
   end
 
-  defp referenced_aggregates(query, source_query) do
+  defp referenced_aggregates(query, source_query, calculations? \\ true) do
     in_filter =
       if query.filter do
         for aggregate <- Ash.Filter.used_aggregates(query.filter, :*) do
@@ -3035,9 +3059,13 @@ defmodule Ash.Actions.Read do
       |> Enum.flat_map(fn {field, _direction} -> field_aggregates(query, field, source_query) end)
 
     in_calculations =
-      query.calculations
-      |> Map.values()
-      |> Enum.flat_map(&field_aggregates(query, &1, source_query))
+      if calculations? do
+        query.calculations
+        |> Map.values()
+        |> Enum.flat_map(&field_aggregates(query, &1, source_query))
+      else
+        []
+      end
 
     in_combinations =
       Enum.flat_map(
