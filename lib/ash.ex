@@ -1067,6 +1067,12 @@ defmodule Ash do
       default: false,
       doc: "If set to `true`, the source being authorized is returned so it can be run."
     ],
+    field_policies?: [
+      type: :boolean,
+      default: true,
+      doc:
+        "With `alter_source?`, whether a returned query loads what its field policies need. Set it to `false` when only the query's filter is used, or the caller adds them itself."
+    ],
     base_query: [
       type: :any,
       doc: "A base query on which to apply an generated filters"

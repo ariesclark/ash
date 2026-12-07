@@ -973,13 +973,8 @@ defmodule Ash.Can do
   defp alter_query(query, authorizer, authorizer_state, context, opts) do
     context = Map.put(context, :query, query)
 
-    with {:ok, query, _} <-
-           Ash.Authorizer.add_calculations(
-             authorizer,
-             query,
-             authorizer_state,
-             context
-           ),
+    with {:ok, query} <-
+           add_field_calculations(query, authorizer, authorizer_state, context, opts),
          {:ok, new_filter} <-
            Ash.Authorizer.alter_filter(
              authorizer,
@@ -1001,6 +996,16 @@ defmodule Ash.Can do
              context
            ) do
       {:ok, true, %{query | filter: hydrated, sort: new_sort}}
+    end
+  end
+
+  defp add_field_calculations(query, authorizer, authorizer_state, context, opts) do
+    if Keyword.get(opts, :field_policies?, true) do
+      with {:ok, query, _} <-
+             Ash.Authorizer.add_calculations(authorizer, query, authorizer_state, context),
+           do: {:ok, query}
+    else
+      {:ok, query}
     end
   end
 

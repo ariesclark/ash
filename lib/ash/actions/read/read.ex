@@ -2154,7 +2154,9 @@ defmodule Ash.Actions.Read do
              pre_flight?: false,
              filter_with: opts[:authorize_with] || :filter,
              run_queries?: false,
-             alter_source?: true
+             alter_source?: true,
+             # `add_field_level_auth/3` loaded them before the calculations were split.
+             field_policies?: false
            ) do
         {:ok, true} ->
           {:ok, query}

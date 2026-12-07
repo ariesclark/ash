@@ -80,6 +80,7 @@ defmodule Ash.Policy.Check.CanRead do
   defp related_filter(query, actor) do
     case Ash.can(query, actor,
            alter_source?: true,
+           field_policies?: false,
            run_queries?: false,
            no_check?: true,
            pre_flight?: false,
