@@ -420,9 +420,14 @@ defmodule Ash.Actions.Read do
 
         {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
 
+        {query_without_subquery_loads, subquery_loads} =
+          Ash.Actions.Read.LoadStrategy.split(query, opts)
+
+        opts = Keyword.put(opts, :subquery_loads, subquery_loads)
+
         if opts[:data_layer_query?] do
           data_layer_query(
-            query,
+            query_without_subquery_loads,
             calculations_at_runtime,
             calculations_in_query,
             source_fields,
@@ -442,7 +447,7 @@ defmodule Ash.Actions.Read do
                 )
               else
                 do_read(
-                  query,
+                  query_without_subquery_loads,
                   calculations_at_runtime,
                   calculations_in_query,
                   source_fields,
@@ -478,7 +483,13 @@ defmodule Ash.Actions.Read do
                      opts[:authorize?]
                    ),
                  {:ok, data} <-
-                   load_relationships(data, query, opts),
+                   Ash.Actions.Read.LoadStrategy.attach(data, subquery_loads, query, opts),
+                 {:ok, data} <-
+                   load_relationships(
+                     data,
+                     Ash.Actions.Read.LoadStrategy.without(query, subquery_loads),
+                     opts
+                   ),
                  {:ok, data} <-
                    Ash.Actions.Read.Calculations.run(
                      data,
@@ -710,7 +721,11 @@ defmodule Ash.Actions.Read do
                      :ok <- validate_combinations(query, calculations_at_runtime, query.load),
                      {:ok, data_layer_query} <-
                        Ash.Query.data_layer_query(query,
-                         data_layer_calculations: data_layer_calculations
+                         data_layer_calculations: data_layer_calculations,
+                         subquery_loads:
+                           Ash.Actions.Read.LoadStrategy.data_layer_entries(
+                             opts[:subquery_loads] || []
+                           )
                        ),
                      {{:ok, results}, query} <-
                        run_query(
@@ -902,9 +917,13 @@ defmodule Ash.Actions.Read do
         with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
              :ok <- validate_combinations(query, calculations_at_runtime, query.load),
              {:ok, data_layer_query} <-
-               Ash.Query.data_layer_query(query, data_layer_calculations: data_layer_calculations) do
+               Ash.Query.data_layer_query(query,
+                 data_layer_calculations: data_layer_calculations,
+                 subquery_loads:
+                   Ash.Actions.Read.LoadStrategy.data_layer_entries(opts[:subquery_loads] || [])
+               ) do
           # `Ash.page/2` reruns the read with these, so it must produce a page.
-          page_opts = Keyword.delete(opts, :data_layer_query?)
+          page_opts = Keyword.drop(opts, [:data_layer_query?, :subquery_loads, :subquery_load?])
 
           {:ok,
            %{
@@ -1025,7 +1044,22 @@ defmodule Ash.Actions.Read do
                  end
                end
              end,
-             count: fn -> count.() end
+             count: fn -> count.() end,
+             # The rows of this query, run by the data layer inside another query.
+             process: fn records ->
+               with {:ok, records} <- run_authorize_results(query, records),
+                    {:ok, records, _notifications} <- run_after_action(query, records) do
+                 load_data_layer_results(
+                   records,
+                   query,
+                   query,
+                   initial_query,
+                   calculations_at_runtime,
+                   calculations_in_query,
+                   opts
+                 )
+               end
+             end
            }}
         else
           {:error, error} ->
@@ -1163,6 +1197,8 @@ defmodule Ash.Actions.Read do
              opts[:tracer],
              opts[:authorize?]
            ),
+         {:ok, records} <-
+           Ash.Actions.Read.LoadStrategy.attach(records, opts[:subquery_loads] || [], query, opts),
          {:ok, records} <- load_relationships(records, query, opts),
          {:ok, records} <-
            Ash.Actions.Read.Calculations.run(
@@ -3298,6 +3334,9 @@ defmodule Ash.Actions.Read do
 
   @doc false
   def add_page(data, action, count, sort, original_query, new_query, opts) do
+    # a page reruns the read with its opts; the rerun decides its own subquery loads
+    opts = Keyword.drop(opts, [:subquery_loads, :subquery_load?])
+
     cond do
       not paginated?(original_query, action, opts) ->
         data

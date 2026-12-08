@@ -426,9 +426,25 @@ User
 |> Ash.read()
 ```
 
-At present, loading relationships in the query is fundamentally the same as
-loading on records. Eventually, data layers will be able to optimize these loads
-(potentially including them as joins in the main query).
+By default, loading relationships in the query is fundamentally the same as
+loading on records: each relationship is read with a query of its own, after
+the main query (the `:separate` load strategy).
+
+### Load strategies
+
+A data layer that supports it can load relationships in the main query
+instead, as subqueries, so a read with loads takes one round trip to the
+database. Turn it on with:
+
+```elixir
+config :ash, :default_load_strategy, :subquery
+```
+
+Each related read is still built from its own action, with its preparations,
+authorization filter, calculations and sort, and its rows are processed as
+they would have been. Loads the data layer doesn't support with `:subquery`
+(AshPostgres: `many_to_many`, manual relationships, a limit or offset, or a
+locked read, for example) are loaded with `:separate`, as before.
 
 See `Ash.Query.load/2` for more information.
 

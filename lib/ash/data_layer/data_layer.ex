@@ -96,6 +96,7 @@ defmodule Ash.DataLayer do
           | {:atomic, :create}
           | {:exists, :unrelated}
           | {:lateral_join, list(Ash.Resource.t())}
+          | {:load_strategy, :subquery, Ash.Resource.Relationships.relationship()}
           | {:join, Ash.Resource.t()}
           | {:aggregate, :unrelated}
           | {:aggregate, Ash.Query.Aggregate.kind()}
@@ -343,6 +344,20 @@ defmodule Ash.DataLayer do
               Ash.Resource.t()
             ) ::
               {:ok, data_layer_query()} | {:error, term}
+  @doc """
+  Loads relationships with the `:subquery` load strategy: in a subquery of the query itself, so
+  they come back with its rows. Each entry names a relationship whose data layer query is
+  already built, with its own authorization, calculations and sort. The data layer correlates it
+  to each result and returns the related rows as it would have returned them from running that
+  query, in each result's `__metadata__.__ash_subquery_loads__` under the entry's name. Only
+  called for relationships the data layer `can?/2` `{:load_strategy, :subquery, relationship}`.
+  """
+  @callback add_subquery_loads(
+              data_layer_query(),
+              list({name :: atom, Ash.Resource.Relationships.relationship(), data_layer_query()}),
+              Ash.Resource.t()
+            ) ::
+              {:ok, data_layer_query()} | {:error, term}
   @callback destroy(Ash.Resource.t(), Ash.Changeset.t()) ::
               :ok | {:error, term} | {:error, :no_rollback, term}
   @callback transaction(
@@ -414,6 +429,7 @@ defmodule Ash.DataLayer do
                       add_aggregates: 3,
                       add_calculation: 4,
                       add_calculations: 3,
+                      add_subquery_loads: 3,
                       run_aggregate_query: 3,
                       run_aggregate_query_with_lateral_join: 5,
                       transform_query: 1,
@@ -1494,6 +1510,25 @@ defmodule Ash.DataLayer do
         end
       end)
     end
+  end
+
+  @spec add_subquery_loads(
+          data_layer_query(),
+          list({atom, Ash.Resource.Relationships.relationship(), data_layer_query()}),
+          Ash.Resource.t()
+        ) ::
+          {:ok, data_layer_query()} | {:error, term}
+  def add_subquery_loads(query, [], _), do: {:ok, query}
+
+  def add_subquery_loads(query, loads, resource) do
+    Ash.BehaviourHelpers.call_and_validate_return(
+      Ash.DataLayer.data_layer(resource),
+      :add_subquery_loads,
+      [query, loads, resource],
+      [{:ok, :_}, {:error, :_}],
+      behaviour: __MODULE__,
+      callback_name: "add_subquery_loads/3"
+    )
   end
 
   @doc false

@@ -32,6 +32,11 @@ defmodule Ash.Actions.Read.Relationships do
     |> attach_related_records(records)
   end
 
+  @doc false
+  def attach_related(records, relationship, related_records, related_query) do
+    do_attach_related_records(records, relationship, related_records, related_query)
+  end
+
   defp attach_related_records(relationships_queries_and_related_records, records) do
     Enum.reduce_while(relationships_queries_and_related_records, {:ok, records}, fn
       {relationship, related_query, {:ok, related_records}}, {:ok, records} ->
@@ -1456,7 +1461,8 @@ defmodule Ash.Actions.Read.Relationships do
     result_records
   end
 
-  defp select_destination_attribute(related_query, relationship) do
+  @doc false
+  def select_destination_attribute(related_query, relationship) do
     if Map.get(relationship, :no_attributes?) ||
          !Ash.Resource.Info.attribute(
            relationship.destination,

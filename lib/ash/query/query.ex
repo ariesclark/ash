@@ -4613,7 +4613,10 @@ defmodule Ash.Query do
          {:ok, query} <- Ash.DataLayer.limit(query, ash_query.limit, resource),
          {:ok, query} <- Ash.DataLayer.offset(query, ash_query.offset, resource),
          {:ok, query} <- Ash.DataLayer.lock(query, ash_query.lock, resource),
-         {:ok, query} <- maybe_return_query(query, resource, opts) do
+         {:ok, query} <- maybe_return_query(query, resource, opts),
+         # last, so that nothing wraps the query in a subquery after its loads are selected
+         {:ok, query} <-
+           Ash.DataLayer.add_subquery_loads(query, opts[:subquery_loads] || [], resource) do
       if opts[:no_modify?] || !ash_query.action || !ash_query.action.modify_query do
         {:ok, query}
       else
