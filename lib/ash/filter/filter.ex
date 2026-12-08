@@ -3437,12 +3437,26 @@ defmodule Ash.Filter do
       nil ->
         expression = Ash.Resource.Calculation.expression(calc.module, calc.opts, calc.context)
 
+        hydrated =
+          case Ash.Resource.Calculation.Expression.hydrated(resource, calc,
+                 actor: calc.context.actor,
+                 tenant: calc.context.tenant,
+                 args: calc.context.arguments,
+                 context: calc.context.source_context
+               ) do
+            :none ->
+              hydrate_refs(expression, %{
+                resource: resource,
+                relationship_path: [],
+                public?: false
+              })
+
+            result ->
+              result
+          end
+
         {refs, cache} =
-          case hydrate_refs(expression, %{
-                 resource: resource,
-                 relationship_path: [],
-                 public?: false
-               }) do
+          case hydrated do
             {:ok, expression} ->
               {refs, cache} =
                 do_list_refs(

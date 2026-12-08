@@ -187,6 +187,14 @@ defmodule Ash.Resource do
 
       Ash.Schema.define_schema()
 
+      @ash_hydrated_calculations Ash.Resource.Calculation.Expression.hydrate_own_calculations(
+                                   __MODULE__
+                                 )
+
+      @doc false
+      def __ash_hydrated_calculation__(name),
+        do: Map.get(Spark.Dsl.opaque(@ash_hydrated_calculations), name)
+
       if Ash.Schema.define?(__MODULE__) do
         module = __MODULE__
 

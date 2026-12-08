@@ -1174,11 +1174,7 @@ defmodule Ash.Actions.Read.Calculations do
         context: calculation.context.source_context
       )
 
-    case Ash.Filter.hydrate_refs(expression, %{
-           resource: ash_query.resource,
-           public?: false,
-           source_context: ash_query.context
-         }) do
+    case hydrate_expression(calculation, expression, ash_query) do
       {:ok, hydrated} ->
         Ash.Actions.Read.add_calc_context_to_filter(
           hydrated,
@@ -1194,6 +1190,27 @@ defmodule Ash.Actions.Read.Calculations do
 
       _ ->
         expression
+    end
+  end
+
+  # `expression` is the calculation's expression with its templates filled. The one hydrated
+  # when the resource compiled is used when there is one.
+  defp hydrate_expression(calculation, expression, ash_query) do
+    case Ash.Resource.Calculation.Expression.hydrated(ash_query.resource, calculation,
+           actor: calculation.context.actor,
+           tenant: ash_query.to_tenant,
+           args: calculation.context.arguments,
+           context: calculation.context.source_context
+         ) do
+      :none ->
+        Ash.Filter.hydrate_refs(expression, %{
+          resource: ash_query.resource,
+          public?: false,
+          source_context: ash_query.context
+        })
+
+      result ->
+        result
     end
   end
 
@@ -1226,12 +1243,8 @@ defmodule Ash.Actions.Read.Calculations do
                 context: calculation.context.source_context
               )
 
-          expression
-          |> Ash.Filter.hydrate_refs(%{
-            resource: ash_query.resource,
-            public?: false,
-            source_context: ash_query.context
-          })
+          calculation
+          |> hydrate_expression(expression, ash_query)
           |> case do
             {:ok, expression} ->
               expression =

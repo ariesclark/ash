@@ -4803,12 +4803,28 @@ defmodule Ash.Actions.Read do
             context: calculation.context.source_context
           )
 
-        case Ash.Filter.hydrate_refs(expression, %{
-               resource: query.resource,
-               public?: false,
-               first_combination: Enum.at(query.combination_of, 0),
-               parent_stack: parent_stack_from_context(query.context)
-             }) do
+        hydrated =
+          if query.combination_of in [nil, []] do
+            Ash.Resource.Calculation.Expression.hydrated(query.resource, calculation,
+              actor: calculation.context.actor,
+              tenant: query.to_tenant,
+              args: calculation.context.arguments,
+              context: calculation.context.source_context
+            )
+          else
+            :none
+          end
+
+        case (if hydrated == :none do
+                Ash.Filter.hydrate_refs(expression, %{
+                  resource: query.resource,
+                  public?: false,
+                  first_combination: Enum.at(query.combination_of, 0),
+                  parent_stack: parent_stack_from_context(query.context)
+                })
+              else
+                hydrated
+              end) do
           {:ok, expression} ->
             {calculation, expression} =
               RelatedAuthorization.authorize_calculation(
