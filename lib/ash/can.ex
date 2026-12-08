@@ -1010,13 +1010,13 @@ defmodule Ash.Can do
   end
 
   defp fill_template(expr, context, opts) do
-    {:ok, expr} =
-      Ash.Filter.hydrate_refs(expr, %{
-        resource: context.resource,
-        public?: false
-      })
-
     if opts[:atomic_changeset] do
+      {:ok, expr} =
+        Ash.Filter.hydrate_refs(expr, %{
+          resource: context.resource,
+          public?: false
+        })
+
       Ash.Expr.fill_template(
         expr,
         actor: context.actor,
@@ -1499,7 +1499,21 @@ defmodule Ash.Can do
       _ ->
         case opts[:filter_with] || :filter do
           :filter ->
-            Ash.Query.filter(or_query(query, resource, domain, subject), ^filter)
+            query = or_query(query, resource, domain, subject)
+
+            # The filter is parsed already, so it joins the query's without parsing again.
+            if Ash.DataLayer.data_layer_can?(resource, :filter) do
+              %{
+                query
+                | filter:
+                    Ash.Filter.add_to_filter!(query.filter, %Ash.Filter{
+                      resource: resource,
+                      expression: filter
+                    })
+              }
+            else
+              Ash.Query.filter(query, ^filter)
+            end
 
           :error ->
             Ash.Query.filter(
