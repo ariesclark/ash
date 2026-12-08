@@ -998,47 +998,17 @@ defmodule Ash.Actions.Read.Calculations do
       |> Map.values()
       |> Enum.reduce_while({:ok, [], [], ash_query}, fn calculation,
                                                         {:ok, in_query, at_runtime, ash_query} ->
+        {hydrated_expression, context} = Map.pop(calculation.context, :hydrated_expression)
+        calculation = %{calculation | context: context}
+
+        ash_query = %{
+          ash_query
+          | calculations: Map.put(ash_query.calculations, calculation.name, calculation)
+        }
+
         if Ash.Resource.Calculation.has_expression?(calculation.module) do
           expression =
-            calculation.opts
-            |> Ash.Expr.fill_template(
-              actor: calculation.context.actor,
-              tenant: ash_query.to_tenant,
-              args: calculation.context.arguments,
-              context: calculation.context.source_context
-            )
-            |> then(
-              &Ash.Resource.Calculation.expression(calculation.module, &1, calculation.context)
-            )
-            |> Ash.Expr.fill_template(
-              actor: calculation.context.actor,
-              tenant: ash_query.to_tenant,
-              args: calculation.context.arguments,
-              context: calculation.context.source_context
-            )
-
-          expression =
-            case Ash.Filter.hydrate_refs(expression, %{
-                   resource: ash_query.resource,
-                   public?: false,
-                   source_context: ash_query.context
-                 }) do
-              {:ok, hydrated} ->
-                Ash.Actions.Read.add_calc_context_to_filter(
-                  hydrated,
-                  calculation.context.actor,
-                  calculation.context.authorize?,
-                  calculation.context.tenant,
-                  calculation.context.tracer,
-                  domain,
-                  ash_query.resource,
-                  parent_stack: Ash.Actions.Read.parent_stack_from_context(ash_query.context),
-                  source_context: ash_query.context
-                )
-
-              _ ->
-                expression
-            end
+            hydrated_expression || split_expression(calculation, ash_query, domain)
 
           case try_evaluate(
                  expression,
@@ -1187,11 +1157,60 @@ defmodule Ash.Actions.Read.Calculations do
     end)
   end
 
+  defp split_expression(calculation, ash_query, domain) do
+    expression =
+      calculation.opts
+      |> Ash.Expr.fill_template(
+        actor: calculation.context.actor,
+        tenant: ash_query.to_tenant,
+        args: calculation.context.arguments,
+        context: calculation.context.source_context
+      )
+      |> then(&Ash.Resource.Calculation.expression(calculation.module, &1, calculation.context))
+      |> Ash.Expr.fill_template(
+        actor: calculation.context.actor,
+        tenant: ash_query.to_tenant,
+        args: calculation.context.arguments,
+        context: calculation.context.source_context
+      )
+
+    case Ash.Filter.hydrate_refs(expression, %{
+           resource: ash_query.resource,
+           public?: false,
+           source_context: ash_query.context
+         }) do
+      {:ok, hydrated} ->
+        Ash.Actions.Read.add_calc_context_to_filter(
+          hydrated,
+          calculation.context.actor,
+          calculation.context.authorize?,
+          calculation.context.tenant,
+          calculation.context.tracer,
+          domain,
+          ash_query.resource,
+          parent_stack: Ash.Actions.Read.parent_stack_from_context(ash_query.context),
+          source_context: ash_query.context
+        )
+
+      _ ->
+        expression
+    end
+  end
+
   defp should_be_in_expression?(calculation, expression \\ nil, ash_query) do
+    with {:ok, value, _expression} <-
+           should_be_in_expression_with_expression(calculation, expression, ash_query) do
+      {:ok, value}
+    end
+  end
+
+  # Also returns the hydrated expression it decided on (`nil` when the answer was already in
+  # the calculation's context), so `split_and_load_calculations/6` doesn't build it again.
+  defp should_be_in_expression_with_expression(calculation, expression, ash_query) do
     if Ash.Resource.Calculation.has_expression?(calculation.module) do
       case Map.fetch(calculation.context, :should_be_in_expression?) do
         {:ok, value} ->
-          {:ok, value}
+          {:ok, value, nil}
 
         :error ->
           expression =
@@ -1233,7 +1252,7 @@ defmodule Ash.Actions.Read.Calculations do
               |> Enum.all?(fn %{module: module} ->
                 Ash.Resource.Calculation.has_expression?(module)
               end)
-              |> then(&{:ok, &1})
+              |> then(&{:ok, &1, expression})
 
             {:error, error} ->
               {:error,
@@ -1243,8 +1262,26 @@ defmodule Ash.Actions.Read.Calculations do
           end
       end
     else
-      {:ok, false}
+      {:ok, false, nil}
     end
+  end
+
+  # Keeps the hydrated expression next to the decision until `split_and_load_calculations/6`
+  # takes it, so the calculation's expression is built once per read.
+  defp put_expression_decision(query, name, in_expression?, expression) do
+    Map.update!(query, :calculations, fn calculations ->
+      Map.update!(calculations, name, fn calc ->
+        Map.update!(calc, :context, fn context ->
+          context = Map.put(context, :should_be_in_expression?, in_expression?)
+
+          if expression do
+            Map.put(context, :hydrated_expression, expression)
+          else
+            context
+          end
+        end)
+      end)
+    end)
   end
 
   defp load_calculation_requirements(
@@ -1266,34 +1303,22 @@ defmodule Ash.Actions.Read.Calculations do
 
       should_be_in_expression_result =
         if has_expression? do
-          should_be_in_expression?(calculation, query)
+          should_be_in_expression_with_expression(calculation, nil, query)
         else
-          {:ok, false}
+          {:ok, false, nil}
         end
 
       case should_be_in_expression_result do
         {:error, error} ->
           Ash.Query.add_error(query, error)
 
-        {:ok, true} ->
-          Map.update!(query, :calculations, fn calculations ->
-            Map.update!(calculations, calculation.name, fn calc ->
-              Map.update!(calc, :context, fn context ->
-                Map.put(context, :should_be_in_expression?, true)
-              end)
-            end)
-          end)
+        {:ok, true, expression} ->
+          put_expression_decision(query, calculation.name, true, expression)
 
-        {:ok, false} ->
+        {:ok, false, expression} ->
           query =
             if has_expression? do
-              Map.update!(query, :calculations, fn calculations ->
-                Map.update!(calculations, calculation.name, fn calc ->
-                  Map.update!(calc, :context, fn context ->
-                    Map.put(context, :should_be_in_expression?, false)
-                  end)
-                end)
-              end)
+              put_expression_decision(query, calculation.name, false, expression)
             else
               query
             end
