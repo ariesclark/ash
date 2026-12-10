@@ -1070,15 +1070,18 @@ defmodule Ash.Actions.Read do
            }}
         else
           {:error, error} ->
-            {{:error, error}, query}
+            {:error, error}
         end
       end)
     else
       {:ok, query} ->
-        {{:error, query}, query}
+        {:error, Ash.Error.to_ash_error(query)}
+
+      {%{valid?: false} = query, _notifications} ->
+        {:error, Ash.Error.to_ash_error(query)}
 
       {:error, error} ->
-        {{:error, error}, query}
+        {:error, error}
     end
   end
 
