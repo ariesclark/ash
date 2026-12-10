@@ -165,9 +165,13 @@ defmodule Ash.Page.Keyset do
   def data_with_keyset(results, resource, sort) when is_list(results) do
     signing_key = signing_key()
 
+    types =
+      if is_nil(signing_key),
+        do: Enum.map(sort, fn {field, _direction} -> field_type(resource, field) end)
+
     Enum.map(results, fn result ->
       keyset =
-        case encode(result, resource, sort, signing_key) do
+        case encode(result, resource, sort, signing_key, types) do
           {:ok, keyset} -> keyset
           {:error, _} -> nil
         end
@@ -555,6 +559,44 @@ defmodule Ash.Page.Keyset do
       with {:ok, json} <- encode_json(resource, sort, values) do
         {:ok, Base.encode64(json)}
       end
+    end
+  end
+
+  defp encode(record, resource, sort, nil, types) do
+    values = field_values(record, sort)
+
+    with {:ok, dumped} <- dump_json_values(types, values),
+         {:ok, json} <- Jason.encode(dumped) do
+      {:ok, Base.encode64(json)}
+    else
+      _ -> encode(record, resource, sort, nil)
+    end
+  rescue
+    _ -> encode(record, resource, sort, nil)
+  end
+
+  defp encode(record, resource, sort, signing_key, _types),
+    do: encode(record, resource, sort, signing_key)
+
+  defp dump_json_values(types, values) do
+    types
+    |> Enum.zip(values)
+    |> Enum.reduce_while({:ok, []}, fn
+      {_type, nil}, {:ok, acc} ->
+        {:cont, {:ok, [nil | acc]}}
+
+      {:error, value}, {:ok, acc} ->
+        {:cont, {:ok, [value | acc]}}
+
+      {{type, constraints}, value}, {:ok, acc} ->
+        case Ash.Type.dump_to_embedded(type, value, constraints) do
+          {:ok, dumped} -> {:cont, {:ok, [dumped | acc]}}
+          _ -> {:halt, :error}
+        end
+    end)
+    |> case do
+      {:ok, dumped} -> {:ok, Enum.reverse(dumped)}
+      :error -> :error
     end
   end
 
