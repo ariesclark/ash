@@ -114,6 +114,16 @@ defmodule Ash do
                           doc:
                             "The maximum number of processes allowed to be started for parallel loading of relationships and calculations. Defaults to `System.schedulers_online() * 2`"
                         ],
+                        load_strategy: [
+                          type: {:one_of, [:separate, :inline]},
+                          doc: """
+                          How to load relationships. `:separate` loads each with a query of its
+                          own; `:inline` has the data layer return them inline with their parent
+                          rows where it can, and loads the rest separately. Loads at every level
+                          of the read follow it. Defaults to the data layer's choice. See the
+                          relationships guide for what this changes.
+                          """
+                        ],
                         lock: [
                           type: :any,
                           doc: "A lock statement to add onto the query"
@@ -290,6 +300,7 @@ defmodule Ash do
                        type: :any,
                        doc: "A lock statement to add onto the query"
                      ],
+                     load_strategy: Keyword.fetch!(@read_opts_schema, :load_strategy),
                      tenant: [
                        type: {:protocol, Ash.ToTenant},
                        doc: "The tenant to set on the query being run"

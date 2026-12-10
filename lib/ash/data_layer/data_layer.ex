@@ -11,6 +11,8 @@ defmodule Ash.DataLayer do
 
   @type t :: module
   @type data_layer_query() :: struct
+  @type relationship_load() ::
+          {name :: atom, Ash.Resource.Relationships.relationship(), data_layer_query()}
   @type lock_type :: :for_update | term()
   @type transaction_reason ::
           %{
@@ -96,6 +98,7 @@ defmodule Ash.DataLayer do
           | {:atomic, :create}
           | {:exists, :unrelated}
           | {:lateral_join, list(Ash.Resource.t())}
+          | {:load_strategy, :inline, Ash.Resource.Relationships.relationship()}
           | {:join, Ash.Resource.t()}
           | {:aggregate, :unrelated}
           | {:aggregate, Ash.Query.Aggregate.kind()}
@@ -343,6 +346,34 @@ defmodule Ash.DataLayer do
               Ash.Resource.t()
             ) ::
               {:ok, data_layer_query()} | {:error, term}
+
+  @doc """
+  The load strategy reads of `resource` use when they don't set the `load_strategy` option.
+  Defaults to `:separate`.
+  """
+  @callback default_load_strategy(Ash.Resource.t()) :: :separate | :inline
+
+  @doc """
+  Adds relationship loads to `query`, so that it returns each result's related rows inline
+  with it, for the `:inline` load strategy.
+
+  Each entry is `{name, relationship, data_layer_query}`, where `data_layer_query` is the
+  related read's data layer query. Each result must hold, in
+  `__metadata__.__ash_relationship_loads__[name]`, the rows `run_query/2` would return for
+  `data_layer_query` whose `relationship.destination_attribute` equals the result's
+  `relationship.source_attribute`.
+
+  Ash calls this only for `has_many`, `has_one` and `belongs_to` relationships with attributes
+  for which `can?/2` returns true for `{:load_strategy, :inline, relationship}`, and never for a
+  manual read, one with `distinct`, a combination or `modify_query`, or one whose result is set
+  with `Ash.Query.set_result/2`. An entry missing from any result loads separately.
+  """
+  @callback add_relationship_loads(
+              data_layer_query(),
+              list(relationship_load()),
+              Ash.Resource.t()
+            ) ::
+              {:ok, data_layer_query()} | {:error, term}
   @callback destroy(Ash.Resource.t(), Ash.Changeset.t()) ::
               :ok | {:error, term} | {:error, :no_rollback, term}
   @callback transaction(
@@ -414,6 +445,8 @@ defmodule Ash.DataLayer do
                       add_aggregates: 3,
                       add_calculation: 4,
                       add_calculations: 3,
+                      default_load_strategy: 1,
+                      add_relationship_loads: 3,
                       run_aggregate_query: 3,
                       run_aggregate_query_with_lateral_join: 5,
                       transform_query: 1,
@@ -456,6 +489,26 @@ defmodule Ash.DataLayer do
       end
     else
       true
+    end
+  end
+
+  @doc false
+  @spec default_load_strategy(Ash.Resource.t()) :: :separate | :inline
+  def default_load_strategy(resource) do
+    data_layer = data_layer(resource)
+
+    if data_layer && Code.ensure_loaded?(data_layer) &&
+         function_exported?(data_layer, :default_load_strategy, 1) do
+      Ash.BehaviourHelpers.call_and_validate_return(
+        data_layer,
+        :default_load_strategy,
+        [resource],
+        [:separate, :inline],
+        behaviour: __MODULE__,
+        callback_name: "default_load_strategy/1"
+      )
+    else
+      :separate
     end
   end
 
@@ -1494,6 +1547,22 @@ defmodule Ash.DataLayer do
         end
       end)
     end
+  end
+
+  @doc false
+  @spec add_relationship_loads(data_layer_query(), list(relationship_load()), Ash.Resource.t()) ::
+          {:ok, data_layer_query()} | {:error, term}
+  def add_relationship_loads(query, [], _), do: {:ok, query}
+
+  def add_relationship_loads(query, loads, resource) do
+    Ash.BehaviourHelpers.call_and_validate_return(
+      Ash.DataLayer.data_layer(resource),
+      :add_relationship_loads,
+      [query, loads, resource],
+      [{:ok, :_}, {:error, :_}],
+      behaviour: __MODULE__,
+      callback_name: "add_relationship_loads/3"
+    )
   end
 
   @doc false

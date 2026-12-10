@@ -51,6 +51,16 @@ defmodule Ash.Actions.Read do
         query
       end
 
+    # Shared, so the related reads of its loads inherit it.
+    query =
+      case opts[:load_strategy] do
+        nil ->
+          query
+
+        load_strategy ->
+          Ash.Query.set_context(query, %{shared: %{private: %{load_strategy: load_strategy}}})
+      end
+
     {query, opts} = Ash.Actions.Helpers.set_context_and_get_opts(domain, query, opts)
     query = Helpers.apply_opts_load(query, opts)
 
@@ -512,8 +522,10 @@ defmodule Ash.Actions.Read do
                      opts[:tracer],
                      opts[:authorize?]
                    ),
+                 {:ok, data, separate_query} <-
+                   Ash.Actions.Read.LoadStrategy.Inline.attach(data, query, query_ran),
                  {:ok, data} <-
-                   load_relationships(data, query, opts),
+                   load_relationships(data, separate_query, opts),
                  {:ok, data} <-
                    Ash.Actions.Read.Calculations.run(
                      data,
@@ -745,10 +757,12 @@ defmodule Ash.Actions.Read do
               ensure_task_stopped(count, fn ->
                 with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
                      :ok <- validate_combinations(query, calculations_at_runtime, query.load),
-                     {:ok, data_layer_query} <-
-                       Ash.Query.data_layer_query(query,
-                         data_layer_calculations: data_layer_calculations,
-                         run_authorize_results?: true
+                     {:ok, data_layer_query, query} <-
+                       data_layer_query_with_relationship_loads(
+                         query,
+                         pre_authorization_query.load,
+                         data_layer_calculations,
+                         opts
                        ),
                      {{:ok, results}, query} <-
                        run_query(
@@ -769,8 +783,7 @@ defmodule Ash.Actions.Read do
                      :ok <- validate_get(results, query.action, query),
                      {query, results} <- drop_pagination_extra(query, results, opts),
                      results <- add_keysets(query, results, query.sort),
-                     {:ok, results} <- run_authorize_results(query, results),
-                     {:ok, results, after_notifications} <- run_after_action(query, results),
+                     {:ok, results, after_notifications} <- after_read(query, results),
                      {:ok, count} <- maybe_await(count, query.timeout) do
                   notify_callback.(query, before_notifications ++ after_notifications)
 
@@ -939,10 +952,12 @@ defmodule Ash.Actions.Read do
       ensure_task_stopped(count, fn ->
         with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
              :ok <- validate_combinations(query, calculations_at_runtime, query.load),
-             {:ok, data_layer_query} <-
-               Ash.Query.data_layer_query(query,
-                 data_layer_calculations: data_layer_calculations,
-                 run_authorize_results?: true
+             {:ok, data_layer_query, query} <-
+               data_layer_query_with_relationship_loads(
+                 query,
+                 pre_authorization_query.load,
+                 data_layer_calculations,
+                 opts
                ) do
           # `Ash.page/2` reruns the read with these, so it must produce a page.
           page_opts = Keyword.delete(opts, :data_layer_query?)
@@ -998,9 +1013,7 @@ defmodule Ash.Actions.Read do
                end
              end,
              run: fn data_layer_query ->
-               notify? = !Process.put(:ash_started_transaction?, true)
-
-               try do
+               with_notifications(query, fn notify? ->
                  with {{:ok, results}, query} <-
                         run_query(
                           set_phase(query, :executing),
@@ -1020,8 +1033,7 @@ defmodule Ash.Actions.Read do
                       :ok <- validate_get(results, query.action, query),
                       {query, results} <- drop_pagination_extra(query, results, opts),
                       results <- add_keysets(query, results, query.sort),
-                      {:ok, results} <- run_authorize_results(query, results),
-                      {:ok, results, after_notifications} <- run_after_action(query, results),
+                      {:ok, results, after_notifications} <- after_read(query, results),
                       {:ok, resolved_count} <- count.() do
                    notify_or_store(query, before_notifications ++ after_notifications, notify?)
 
@@ -1059,15 +1071,35 @@ defmodule Ash.Actions.Read do
                    {:error, error} ->
                      {:error, Ash.Error.to_ash_error(replace_forbidden_placeholder(error, query))}
                  end
-               after
-                 if notify? do
-                   Process.delete(:ash_started_transaction?)
-                   notify_or_store(query, [], true)
-                 end
-               end
+               end)
              end,
              count: fn -> count.() end
            }}
+          |> add_records_from_rows(opts, fn rows ->
+            with_notifications(query, fn notify? ->
+              with {:ok, records} <-
+                     {:ok, rows}
+                     |> Helpers.select(query)
+                     |> Helpers.load_runtime_types(query, true),
+                   records <- add_keysets(query, records, query.sort),
+                   {:ok, records, after_notifications} <- after_read(query, records) do
+                notify_or_store(query, before_notifications ++ after_notifications, notify?)
+
+                load_data_layer_results(
+                  records,
+                  query,
+                  query,
+                  initial_query,
+                  calculations_at_runtime,
+                  calculations_in_query,
+                  opts
+                )
+              else
+                {:error, error} ->
+                  {:error, Ash.Error.to_ash_error(replace_forbidden_placeholder(error, query))}
+              end
+            end)
+          end)
         else
           {:error, error} ->
             {:error, error}
@@ -1082,6 +1114,46 @@ defmodule Ash.Actions.Read do
 
       {:error, error} ->
         {:error, error}
+    end
+  end
+
+  # `load` is the query's loads before its before action hooks ran: those are the ones
+  # `load_relationships/3` loads, so a hook adding or removing one changes nothing either way.
+  defp data_layer_query_with_relationship_loads(query, load, data_layer_calculations, opts) do
+    {query, relationship_loads} = Ash.Actions.Read.LoadStrategy.Inline.split(query, load, opts)
+
+    with {:ok, data_layer_query} <-
+           Ash.Query.data_layer_query(query,
+             data_layer_calculations: data_layer_calculations,
+             run_authorize_results?: true,
+             relationship_loads: relationship_loads
+           ) do
+      {:ok, data_layer_query, query}
+    end
+  end
+
+  # A related read built for an inline load also returns how to turn the rows the parent's query
+  # selected for it into its records, as running it would have.
+  defp add_records_from_rows({:ok, result}, opts, records_from_rows) do
+    if opts[:inline_load?] do
+      {:ok, Map.put(result, :records_from_rows, records_from_rows)}
+    else
+      {:ok, result}
+    end
+  end
+
+  # Marks the process as running a read, so nested reads queue their notifications for this one
+  # to send.
+  defp with_notifications(query, fun) do
+    notify? = !Process.put(:ash_started_transaction?, true)
+
+    try do
+      fun.(notify?)
+    after
+      if notify? do
+        Process.delete(:ash_started_transaction?)
+        notify_or_store(query, [], true)
+      end
     end
   end
 
@@ -1207,7 +1279,9 @@ defmodule Ash.Actions.Read do
              opts[:tracer],
              opts[:authorize?]
            ),
-         {:ok, records} <- load_relationships(records, query, opts),
+         {:ok, records, separate_query} <-
+           Ash.Actions.Read.LoadStrategy.Inline.attach(records, query, query),
+         {:ok, records} <- load_relationships(records, separate_query, opts),
          {:ok, records} <-
            Ash.Actions.Read.Calculations.run(
              records,
@@ -1507,7 +1581,10 @@ defmodule Ash.Actions.Read do
   end
 
   def add_async_limiter(query, calculations_at_runtime, opts) do
+    # A related read built for an inline load returns before its work runs, so it couldn't stop a
+    # limiter of its own.
     if Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
+         !opts[:inline_load?] &&
          !Application.get_env(:ash, :disable_async?) do
       {:ok, limiter} =
         Ash.Actions.Read.AsyncLimiter.start_link(
@@ -4337,6 +4414,12 @@ defmodule Ash.Actions.Read do
       end
     end)
     |> elem(1)
+  end
+
+  defp after_read(query, results) do
+    with {:ok, results} <- run_authorize_results(query, results) do
+      run_after_action(query, results)
+    end
   end
 
   defp run_after_action(query, results) do

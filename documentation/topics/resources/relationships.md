@@ -426,11 +426,51 @@ User
 |> Ash.read()
 ```
 
-At present, loading relationships in the query is fundamentally the same as
-loading on records. Eventually, data layers will be able to optimize these loads
-(potentially including them as joins in the main query).
-
 See `Ash.Query.load/2` for more information.
+
+### Load strategies
+
+By default, each relationship loads with a query of its own, after the main
+query: the `:separate` load strategy. With the `:inline` strategy, a data layer
+that supports it returns related records inline with their parent rows, in the
+main query, so a read with loads can take one round trip. The data layer picks
+the default (see its documentation), and a read can choose with
+`load_strategy`, which its loads at every level follow:
+
+```elixir
+Ash.read!(query, load_strategy: :inline)
+```
+
+Related reads still apply their action's preparations, policies (field policies
+included), after-action hooks, calculations and sort. The trade-offs:
+
+- A record related to several rows of the main query (a shared `belongs_to`
+  parent) is returned once per row. Ash processes it once.
+- Related reads are prepared before the main query runs, even when it returns
+  no rows, and inside its transaction when its action has `transaction? true`.
+- Related reads run as part of the main query, under its timeout and data layer
+  context, and a database error in one fails the main read without saying which
+  relationship it came from.
+- Related reads are traced when they are built; the time they take is counted
+  in the main read.
+- A related read that can't be inlined once prepared loads separately, and its
+  policies are checked again then.
+
+These load separately:
+
+- Loads the data layer can't inline; see its documentation.
+- Lazy loads, and loads on existing records with `Ash.load/3`.
+- `many_to_many` relationships, those without attributes (manual, `through` or
+  `no_attributes?`), those whose destination has no primary key, and those with
+  `authorize_read_with :error`, a limit, an offset, `from_many?`, or `parent/1`
+  in their filter.
+- Related reads with a limit, offset, lock, pagination, a combination, a result
+  set with `Ash.Query.set_result/2`, `before_action` or transaction hooks, or
+  `parent/1` in their sort, and those whose read action is manual, has
+  `modify_query` or has `transaction? true`. This holds whether the query sets
+  these or a preparation does.
+- Every load of a read with `distinct`, a combination or a result set with
+  `Ash.Query.set_result/2`, or whose action is manual or has `modify_query`.
 
 ### More complex data loading
 
