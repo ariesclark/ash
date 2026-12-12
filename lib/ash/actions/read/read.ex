@@ -3456,13 +3456,22 @@ defmodule Ash.Actions.Read do
   end
 
   defp add_keysets(original_query, data, sort) do
-    action =
-      Enum.find(
-        Ash.Resource.Info.actions(original_query.resource),
-        &(&1.type == :read && &1.pagination && &1.pagination.keyset?)
-      )
+    pagination =
+      if Application.get_env(:ash, :show_keysets_for_all_actions?, true) do
+        action =
+          Enum.find(
+            Ash.Resource.Info.actions(original_query.resource),
+            &(&1.type == :read && &1.pagination && &1.pagination.keyset?)
+          )
 
-    pagination = action && action.pagination
+        action && action.pagination
+      else
+        pagination = original_query.action.pagination
+
+        if pagination_type(original_query.page, pagination) == :keyset do
+          pagination
+        end
+      end
 
     if pagination && !use_data_layer_keyset?(original_query, pagination) do
       Ash.Page.Keyset.data_with_keyset(data, original_query.resource, sort)
