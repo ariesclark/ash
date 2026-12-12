@@ -516,11 +516,21 @@ defmodule Ash.Type.NewType do
       end
 
       defp custom_constraint_keys do
-        Keyword.keys(constraints()) -- Keyword.keys(unquote(subtype_of).constraints())
+        own = constraints()
+        subtype = unquote(subtype_of).constraints()
+
+        if own == subtype do
+          []
+        else
+          Keyword.keys(own) -- Keyword.keys(subtype)
+        end
       end
 
       defp subtype_constraints(constraints) do
-        Keyword.drop(constraints, custom_constraint_keys())
+        case custom_constraint_keys() do
+          [] -> constraints
+          keys -> Keyword.drop(constraints, keys)
+        end
       end
 
       defp custom_constraints(constraints) do
