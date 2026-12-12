@@ -281,6 +281,9 @@ defmodule Ash.Actions.Destroy.Bulk do
               warn_on_aggregates_loaded_after_destroy(query.resource, action, :atomic, opts)
             end
 
+            atomic_changeset =
+              Ash.Changeset.filter(atomic_changeset, opts[:filter])
+
             {atomic_changeset, opts} =
               Ash.Actions.Helpers.set_context_and_get_opts(domain, atomic_changeset, opts)
 
