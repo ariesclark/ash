@@ -742,9 +742,7 @@ defmodule Ash.Test.Actions.BulkDestroyTest do
 
   for strategy <- [:atomic, :atomic_batches, :stream] do
     test "the `filter` option applies to a query input with the #{strategy} strategy" do
-      Ash.bulk_create!([%{title: "keep"}, %{title: "destroy"}], Post, :create,
-        authorize?: false
-      )
+      Ash.bulk_create!([%{title: "keep"}, %{title: "destroy"}], Post, :create, authorize?: false)
 
       Ash.bulk_destroy!(Post, :destroy, %{},
         strategy: unquote(strategy),
