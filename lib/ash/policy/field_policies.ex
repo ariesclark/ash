@@ -35,18 +35,22 @@ defmodule Ash.Policy.FieldPolicies do
           end
         end
 
-      decide_clauses =
-        for {{policies, _fields}, id} <- groups do
+      {decide_clauses, state} =
+        Enum.map_reduce(groups, %{checks: %{}}, fn {{policies, _fields}, id}, state ->
           expression =
             Map.get(expressions, policies) || Policy.static_expression(policies, resource, nil)
 
-          {root, nodes} = nodes(expression, resource, id)
+          state = Map.merge(state, %{resource: resource, group: id, nodes: [], counter: 0})
+          {root, state} = node(expression, true, state)
 
-          quote do
-            def decide(unquote(id), authorizer), do: unquote(root)(authorizer)
-            unquote_splicing(nodes)
-          end
-        end
+          {quote do
+             def decide(unquote(id), authorizer), do: unquote(root)(authorizer)
+             unquote_splicing(Enum.reverse(state.nodes))
+           end, state}
+        end)
+
+      slots = Enum.sort_by(state.checks, fn {_check, {slot, _name}} -> slot end)
+      checks = Enum.map(slots, fn {check, _slot} -> check end)
 
       Module.create(
         module(resource),
@@ -54,26 +58,187 @@ defmodule Ash.Policy.FieldPolicies do
           @moduledoc false
           unquote_splicing(group_clauses)
           def group(_field), do: nil
+
+          # The checks the groups run, by slot: each runs at most once per request, and its result
+          # is kept in that slot of `authorizer.check_results` for the other groups that use it.
+          def checks, do: unquote(Macro.escape(List.to_tuple(checks)))
+          def results, do: unquote(Macro.escape(:erlang.make_tuple(length(checks), :unset)))
+
           def decide(nil, authorizer), do: {false, authorizer}
           unquote_splicing(decide_clauses)
+          unquote_splicing(Enum.map(slots, &slot_function/1))
+
+          defp result(:unknown, slot, authorizer), do: {elem(checks(), slot), authorizer}
+          defp result(value, _slot, authorizer), do: {value, authorizer}
         end,
         Macro.Env.location(env)
       )
     end
   end
 
-  # One function per node of the expression, so that a node reached from both sides of an
-  # `and`/`or` is generated once. Each returns `{value, authorizer}`, where the value is a boolean
-  # or what is left of the node's expression.
-  defp nodes(expression, resource, id) do
-    {name, nodes, _counter} = node(expression, {resource, id, true}, [], 0)
-    {name, Enum.reverse(nodes)}
+  # One function per node of the expression. Each returns `{value, authorizer}`, where the value
+  # is a boolean or what is left of the node's expression.
+  defp node(check, simplify?, state) when is_variable(check) do
+    with true <- simplify?,
+         {:ok, simplified} when simplified != check <- simplified(check, state.resource) do
+      node(simplified, false, state)
+    else
+      :error -> fallback(check, state)
+      _ -> slot(check, state)
+    end
+  end
+
+  defp node(expression, _simplify?, state) do
+    name = name("#{state.group}.#{state.counter}", label(expression))
+    state = %{state | counter: state.counter + 1}
+
+    {body, state} =
+      case expression do
+        value when is_boolean(value) ->
+          {quote(do: {unquote(value), var!(authorizer)}), state}
+
+        b(left and right) ->
+          {left, state} = node(left, true, state)
+          {right, state} = node(right, true, state)
+
+          {quote do
+             case unquote(left)(var!(authorizer)) do
+               {false, authorizer} ->
+                 {false, authorizer}
+
+               {true, authorizer} ->
+                 unquote(right)(authorizer)
+
+               {left, authorizer} ->
+                 case unquote(right)(authorizer) do
+                   {false, authorizer} -> {false, authorizer}
+                   {true, authorizer} -> {left, authorizer}
+                   {right, authorizer} -> {{:and, left, right}, authorizer}
+                 end
+             end
+           end, state}
+
+        b(left or right) ->
+          {left, state} = node(left, true, state)
+          {right, state} = node(right, true, state)
+
+          {quote do
+             case unquote(left)(var!(authorizer)) do
+               {true, authorizer} ->
+                 {true, authorizer}
+
+               {false, authorizer} ->
+                 unquote(right)(authorizer)
+
+               {left, authorizer} ->
+                 case unquote(right)(authorizer) do
+                   {true, authorizer} -> {true, authorizer}
+                   {false, authorizer} -> {left, authorizer}
+                   {right, authorizer} -> {{:or, left, right}, authorizer}
+                 end
+             end
+           end, state}
+
+        b(not inner) ->
+          {inner, state} = node(inner, true, state)
+
+          {quote do
+             case unquote(inner)(var!(authorizer)) do
+               {value, authorizer} when is_boolean(value) -> {not value, authorizer}
+               {inner, authorizer} -> {{:not, inner}, authorizer}
+             end
+           end, state}
+      end
+
+    function =
+      quote do
+        defp unquote(name)(var!(authorizer)), do: unquote(body)
+      end
+
+    {name, %{state | nodes: [function | state.nodes]}}
+  end
+
+  # A check whose module isn't compiled yet is simplified when it runs.
+  defp fallback(check, state) do
+    name = name("#{state.group}.#{state.counter}", label(check))
+
+    function =
+      quote do
+        defp unquote(name)(authorizer),
+          do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), authorizer)
+      end
+
+    {name, %{state | counter: state.counter + 1, nodes: [function | state.nodes]}}
+  end
+
+  # Each check gets a slot, and a function that runs it at most once per request: the first node
+  # to need it calls its `strict_check/3` and keeps the result in the slot for the others.
+  defp slot(check, state) do
+    case state.checks do
+      %{^check => {_slot, name}} ->
+        {name, state}
+
+      checks ->
+        slot = map_size(checks)
+        name = name("check #{slot}", label(check))
+        {name, %{state | checks: Map.put(checks, check, {slot, name})}}
+    end
+  end
+
+  defp slot_function({{check_module, check_opts}, {slot, name}}) do
+    quote do
+      defp unquote(name)(authorizer) do
+        case elem(authorizer.check_results, unquote(slot)) do
+          :unset ->
+            value =
+              Ash.Policy.FieldPolicies.strict_check(
+                unquote(check_module),
+                unquote(Macro.escape(check_opts)),
+                authorizer
+              )
+
+            result(value, unquote(slot), %{
+              authorizer
+              | check_results: put_elem(authorizer.check_results, unquote(slot), value)
+            })
+
+          value ->
+            result(value, unquote(slot), authorizer)
+        end
+      end
+    end
+  end
+
+  @doc false
+  def strict_check(check_module, check_opts, authorizer) do
+    if check_module.requires_original_data?(authorizer, check_opts) and
+         Policy.missing_original_data?(authorizer) do
+      throw(
+        {:error, authorizer,
+         Ash.Error.Forbidden.InitialDataRequired.exception(
+           source:
+             "check: #{Ash.Policy.Check.describe(check_module, check_opts)} requires initial data"
+         )}
+      )
+    end
+
+    case check_module.strict_check(authorizer.actor, authorizer, check_opts) do
+      {:ok, value} when is_boolean(value) or value == :unknown ->
+        value
+
+      {:error, error} ->
+        throw({:error, authorizer, Ash.Error.to_ash_error(error)})
+
+      _invalid ->
+        # Raises the error an invalid return gets everywhere else.
+        Ash.Policy.Check.strict_check(check_module, authorizer.actor, authorizer, check_opts)
+    end
   end
 
   # Each function is named for what it decides, so the generated code and stack traces read as the
   # policy does.
-  defp name(id, counter, label) do
-    name = "#{id}.#{counter} #{label}"
+  defp name(prefix, label) do
+    name = "#{prefix} #{label}"
     String.to_atom(if byte_size(name) > 200, do: binary_part(name, 0, 197) <> "...", else: name)
   end
 
@@ -104,105 +269,20 @@ defmodule Ash.Policy.FieldPolicies do
     _ -> :error
   end
 
-  defp node(expression, {resource, id, simplify?} = group, nodes, counter) do
-    name = name(id, counter, label(expression))
-    counter = counter + 1
-
-    {body, nodes, counter} =
-      case expression do
-        value when is_boolean(value) ->
-          {quote(do: {unquote(value), var!(authorizer)}), nodes, counter}
-
-        b(left and right) ->
-          {left, nodes, counter} = node(left, group, nodes, counter)
-          {right, nodes, counter} = node(right, group, nodes, counter)
-
-          {quote do
-             case unquote(left)(var!(authorizer)) do
-               {false, authorizer} ->
-                 {false, authorizer}
-
-               {true, authorizer} ->
-                 unquote(right)(authorizer)
-
-               {left, authorizer} ->
-                 case unquote(right)(authorizer) do
-                   {false, authorizer} -> {false, authorizer}
-                   {true, authorizer} -> {left, authorizer}
-                   {right, authorizer} -> {{:and, left, right}, authorizer}
-                 end
-             end
-           end, nodes, counter}
-
-        b(left or right) ->
-          {left, nodes, counter} = node(left, group, nodes, counter)
-          {right, nodes, counter} = node(right, group, nodes, counter)
-
-          {quote do
-             case unquote(left)(var!(authorizer)) do
-               {true, authorizer} ->
-                 {true, authorizer}
-
-               {false, authorizer} ->
-                 unquote(right)(authorizer)
-
-               {left, authorizer} ->
-                 case unquote(right)(authorizer) do
-                   {true, authorizer} -> {true, authorizer}
-                   {false, authorizer} -> {left, authorizer}
-                   {right, authorizer} -> {{:or, left, right}, authorizer}
-                 end
-             end
-           end, nodes, counter}
-
-        b(not inner) ->
-          {inner, nodes, counter} = node(inner, group, nodes, counter)
-
-          {quote do
-             case unquote(inner)(var!(authorizer)) do
-               {value, authorizer} when is_boolean(value) -> {not value, authorizer}
-               {inner, authorizer} -> {{:not, inner}, authorizer}
-             end
-           end, nodes, counter}
-
-        check when is_variable(check) and not simplify? ->
-          {fold_fact(check), nodes, counter}
-
-        check when is_variable(check) ->
-          case simplified(check, resource) do
-            {:ok, ^check} ->
-              {fold_fact(check), nodes, counter}
-
-            {:ok, simplified} ->
-              {inner, nodes, counter} = node(simplified, {resource, id, false}, nodes, counter)
-              {quote(do: unquote(inner)(var!(authorizer))), nodes, counter}
-
-            :error ->
-              {quote(
-                 do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), var!(authorizer))
-               ), nodes, counter}
-          end
-      end
-
-    function =
-      quote do
-        defp unquote(name)(var!(authorizer)), do: unquote(body)
-      end
-
-    {name, [function | nodes], counter}
-  end
-
-  defp fold_fact(check) do
-    quote(do: Ash.Policy.Policy.fold_fact(unquote(Macro.escape(check)), var!(authorizer)))
-  end
-
   @doc false
   # Decides one group of fields: `{:authorized, authorizer}`, `{:filter, authorizer, filter}`, or
   # `{:error, error}` when the fields can't be shown.
   def decide(resource, group, authorizer, fields) do
-    authorizer = %{authorizer | for_fields: fields}
+    module = module(resource)
 
-    {value, authorizer} = module(resource).decide(group, authorizer)
+    authorizer = %{
+      authorizer
+      | for_fields: fields,
+        check_results: authorizer.check_results || module.results()
+    }
+
+    {value, authorizer} = module.decide(group, authorizer)
+    authorizer = with_logged_facts(authorizer, module)
 
     case simplify(value, authorizer) do
       true ->
@@ -220,6 +300,24 @@ defmodule Ash.Policy.FieldPolicies do
     end
   catch
     {:error, _authorizer, error} -> {:error, Ash.Error.to_ash_error(error)}
+  end
+
+  # The policy breakdown log reads check results from `facts`, so they are put there only when it is
+  # logged.
+  defp with_logged_facts(authorizer, module) do
+    if Ash.Policy.Info.log_successful_policy_breakdowns() ||
+         authorizer.subject.context[:private][:authorizer_log?] do
+      facts =
+        module.checks()
+        |> Tuple.to_list()
+        |> Enum.zip(Tuple.to_list(authorizer.check_results))
+        |> Enum.reject(fn {_check, value} -> value == :unset end)
+        |> Map.new()
+
+      %{authorizer | facts: Map.merge(authorizer.facts, facts)}
+    else
+      authorizer
+    end
   end
 
   defp simplify(value, _authorizer) when is_boolean(value), do: value

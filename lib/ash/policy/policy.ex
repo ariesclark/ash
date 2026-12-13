@@ -651,11 +651,6 @@ defmodule Ash.Policy.Policy do
   end
 
   @doc false
-  # The value of a check that is already simplified, as `fold_constants/2` gives it.
-  @spec fold_fact(Check.ref(), Authorizer.t()) :: {Expression.t(Check.ref()), Authorizer.t()}
-  def fold_fact(ref, authorizer), do: fold_constants(ref, authorizer)
-
-  @doc false
   # What is left of a field policy's expression once the request's facts are folded in, simplified
   # as `build_requirements_expression/2` does before the expression is solved.
   @spec simplify_residual(Expression.t(Check.ref()), Ash.Resource.t()) ::
@@ -740,14 +735,15 @@ defmodule Ash.Policy.Policy do
     end)
   end
 
+  @doc false
   @spec missing_original_data?(authorizer :: Authorizer.t()) :: boolean()
-  defp missing_original_data?(%Authorizer{
-         changeset: %Ash.Changeset{data: %Ash.Changeset.OriginalDataNotAvailable{}}
-       }) do
+  def missing_original_data?(%Authorizer{
+        changeset: %Ash.Changeset{data: %Ash.Changeset.OriginalDataNotAvailable{}}
+      }) do
     true
   end
 
-  defp missing_original_data?(_), do: false
+  def missing_original_data?(_), do: false
 
   @spec fetch_fact(facts :: map, check :: Check.t() | Check.ref()) ::
           {:ok, Expression.t(Check.ref())} | :error

@@ -18,6 +18,7 @@ defmodule Ash.Policy.Authorizer do
     :subject,
     :for_fields,
     :solver_statement,
+    :check_results,
     context: %{},
     policies: [],
     facts: %{},
@@ -1583,12 +1584,6 @@ defmodule Ash.Policy.Authorizer do
                 log_successful_policy_breakdown(authorizer)
                 {filter, authorizer}
             end
-
-          # This is a hack that we need to clean up.
-          # Creating this kind of expression should be its own thing that we do
-          # with something in the `Expr` module
-
-          %{expression: expr} = Ash.Filter.parse!(query_or_changeset.resource, expr)
 
           {:ok, calculation} =
             Ash.Query.Calculation.new(
