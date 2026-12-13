@@ -65,12 +65,14 @@ defmodule Ash.Policy.FieldPolicies do
         Enum.map_reduce(groups, %{checks: %{}}, fn {{expression, policies, fields}, index},
                                                    state ->
           group_module = Module.concat(module, "Group#{index}")
-          state = Map.merge(state, %{resource: resource, parent: module})
+          state = Map.merge(state, %{resource: resource, used: []})
           {body, state} = node(expression, true, state)
+          used = state.used |> Enum.uniq() |> Enum.sort() |> Enum.map(&{:"check_#{&1}", 1})
 
           contents =
             quote do
-              @moduledoc unquote(group_doc(policies, fields))
+              @moduledoc unquote(group_doc(policies))
+              unquote(if used != [], do: quote(do: import(unquote(module), only: unquote(used))))
               def decide(var!(authorizer)), do: unquote(body)
             end
 
@@ -104,23 +106,20 @@ defmodule Ash.Policy.FieldPolicies do
           defp result(value, _slot, authorizer), do: {value, authorizer}
         end
 
-      Enum.map(group_modules, fn {group_module, _fields, contents} -> {group_module, contents} end) ++
-        [{module, contents}]
+      # The resource's module first: each group imports its checks from it.
+      [
+        {module, contents}
+        | Enum.map(group_modules, fn {group_module, _fields, contents} ->
+            {group_module, contents}
+          end)
+      ]
     end
   end
 
-  defp group_doc(policies, fields) do
-    descriptions =
-      policies
-      |> Enum.map(& &1.description)
-      |> Enum.reject(&is_nil/1)
-      |> Enum.uniq()
-
-    fields = "Fields: #{Enum.join(fields, ", ")}."
-
-    case descriptions do
-      [] -> fields
-      descriptions -> Enum.join(descriptions, "; ") <> ".\n\n" <> fields
+  defp group_doc(policies) do
+    case policies |> Enum.map(& &1.description) |> Enum.reject(&is_nil/1) |> Enum.uniq() do
+      [] -> false
+      descriptions -> Enum.join(descriptions, "; ")
     end
   end
 
@@ -234,8 +233,7 @@ defmodule Ash.Policy.FieldPolicies do
           {slot, %{state | checks: Map.put(checks, check, slot)}}
       end
 
-    name = :"check_#{slot}"
-    {quote(do: unquote(state.parent).unquote(name)(var!(authorizer))), state}
+    {quote(do: unquote(:"check_#{slot}")(var!(authorizer))), %{state | used: [slot | state.used]}}
   end
 
   defp slot_function({{check_module, check_opts} = check, slot}) do
