@@ -13,7 +13,8 @@ defmodule Ash.Actions.Read.Plan do
     :calculations_at_runtime,
     :calculations_in_query,
     :source_fields,
-    :missing_pkeys?
+    :missing_pkeys?,
+    :authorized
   ]
   defstruct @enforce_keys
 end

@@ -465,8 +465,14 @@ defmodule Ash.Actions.Read do
             Ash.Query.ensure_selected(query, source_fields)
           end
 
+        authorized =
+          if !opts[:initial_data] and !opts[:data_layer_query?] do
+            authorize_read(query, opts)
+          end
+
         {:ok,
          %Plan{
+           authorized: authorized,
            query: query,
            initial_query: initial_query,
            opts: opts,
@@ -487,7 +493,8 @@ defmodule Ash.Actions.Read do
         calculations_at_runtime: calculations_at_runtime,
         calculations_in_query: calculations_in_query,
         source_fields: source_fields,
-        missing_pkeys?: missing_pkeys?
+        missing_pkeys?: missing_pkeys?,
+        authorized: authorized
       }) do
     {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
 
@@ -514,6 +521,7 @@ defmodule Ash.Actions.Read do
           else
             do_read(
               query,
+              authorized,
               calculations_at_runtime,
               calculations_in_query,
               source_fields,
@@ -640,13 +648,9 @@ defmodule Ash.Actions.Read do
     end
   end
 
-  defp do_read(
-         %{action: action} = query,
-         calculations_at_runtime,
-         calculations_in_query,
-         source_fields,
-         opts
-       ) do
+  # The query a read runs, authorized, and the query as it was before authorization; or the
+  # error that stops it, for `do_read/6` to return after the read's after_transaction hooks.
+  defp authorize_read(query, opts) do
     with {:ok, %{valid?: true} = query} <- handle_multitenancy(query),
          query <- add_select_if_none_exists(query),
          pre_authorization_query <- query,
@@ -681,162 +685,190 @@ defmodule Ash.Actions.Read do
                ),
              sort: sort
          } do
-      case run_before_transaction_hooks(query) do
-        {:ok, query} ->
-          # Update calculation contexts with any context changes from before_transaction hooks
-          query =
-            add_calc_context_to_query(
-              query,
+      {:ok, query, pre_authorization_query}
+    else
+      {:ok, query} -> {:error, {:error, query}}
+      {:error, error} -> {:error, {:error, error}}
+    end
+  end
+
+  defp do_read(
+         query,
+         {:error, error},
+         _calculations_at_runtime,
+         _calculations_in_query,
+         _source_fields,
+         _opts
+       ) do
+    {run_after_transaction_hooks(error, query), query}
+  end
+
+  defp do_read(
+         query,
+         {:ok, authorized_query, pre_authorization_query},
+         calculations_at_runtime,
+         calculations_in_query,
+         source_fields,
+         opts
+       ) do
+    %{action: action} = query = with_async_limiter(authorized_query, query)
+    pre_authorization_query = with_async_limiter(pre_authorization_query, query)
+
+    case run_before_transaction_hooks(query) do
+      {:ok, query} ->
+        # Update calculation contexts with any context changes from before_transaction hooks
+        query =
+          add_calc_context_to_query(
+            query,
+            opts[:actor],
+            opts[:authorize?],
+            query.tenant,
+            opts[:tracer],
+            query.domain,
+            expand?: false,
+            parent_stack: parent_stack_from_context(query.context),
+            source_context: query.context
+          )
+
+        calculations_at_runtime =
+          Enum.map(calculations_at_runtime, fn calc ->
+            add_calc_context(
+              calc,
               opts[:actor],
               opts[:authorize?],
               query.tenant,
               opts[:tracer],
               query.domain,
-              expand?: false,
-              parent_stack: parent_stack_from_context(query.context),
+              query.resource,
               source_context: query.context
             )
-
-          calculations_at_runtime =
-            Enum.map(calculations_at_runtime, fn calc ->
-              add_calc_context(
-                calc,
-                opts[:actor],
-                opts[:authorize?],
-                query.tenant,
-                opts[:tracer],
-                query.domain,
-                query.resource,
-                source_context: query.context
-              )
-            end)
-
-          calculations_in_query =
-            Enum.map(calculations_in_query, fn calc ->
-              add_calc_context(
-                calc,
-                opts[:actor],
-                opts[:authorize?],
-                query.tenant,
-                opts[:tracer],
-                query.domain,
-                query.resource,
-                source_context: query.context
-              )
-            end)
-
-          maybe_in_transaction(query, opts, fn notify_callback ->
-            with query_before_pagination <- query,
-                 {query, calculations_at_runtime, calculations_in_query} <-
-                   Ash.Actions.Read.Calculations.deselect_known_forbidden_fields(
-                     query,
-                     calculations_at_runtime,
-                     calculations_in_query,
-                     source_fields
-                   ),
-                 {:ok, data_layer_calculations} <-
-                   hydrate_calculations(query, calculations_in_query),
-                 {:ok, query} <- hydrate_aggregates(query),
-                 {:ok, query} <-
-                   hydrate_sort(
-                     query,
-                     opts[:actor],
-                     opts[:authorize?],
-                     query.tenant,
-                     opts[:tracer],
-                     query.domain
-                   ),
-                 {:ok, query} <-
-                   hydrate_combinations(
-                     query,
-                     opts[:actor],
-                     opts[:authorize?],
-                     query.tenant,
-                     opts[:tracer],
-                     query.domain,
-                     query.resource,
-                     expand?: true,
-                     parent_stack: parent_stack_from_context(query.context),
-                     source_context: query.context
-                   ),
-                 {:ok, query, data_layer_calculations, relationship_path_filters} <-
-                   authorize_related(
-                     query,
-                     pre_authorization_query,
-                     data_layer_calculations,
-                     opts
-                   ),
-                 query <- Ash.Query.unset(query, :calculations),
-                 {%{valid?: true} = query, before_notifications} <- run_before_action(query),
-                 {:ok, count} <-
-                   fetch_count(
-                     query,
-                     query_before_pagination,
-                     relationship_path_filters,
-                     opts,
-                     true
-                   ) do
-              ensure_task_stopped(count, fn ->
-                with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
-                     :ok <- validate_combinations(query, calculations_at_runtime, query.load),
-                     {:ok, data_layer_query} <-
-                       Ash.Query.data_layer_query(query,
-                         data_layer_calculations: data_layer_calculations
-                       ),
-                     {{:ok, results}, query} <-
-                       run_query(
-                         set_phase(query, :executing),
-                         data_layer_query,
-                         %{
-                           actor: opts[:actor],
-                           tenant: query.tenant,
-                           authorize?: opts[:authorize?],
-                           domain: query.domain
-                         },
-                         !Keyword.has_key?(opts, :initial_data)
-                       )
-                       |> Helpers.rollback_if_in_transaction(
-                         query.resource,
-                         query
-                       ),
-                     :ok <- validate_get(results, query.action, query),
-                     {query, results} <- drop_pagination_extra(query, results, opts),
-                     results <- add_keysets(query, results, query.sort),
-                     {:ok, results} <- run_authorize_results(query, results),
-                     {:ok, results, after_notifications} <- run_after_action(query, results),
-                     {:ok, count} <- maybe_await(count, query.timeout) do
-                  notify_callback.(query, before_notifications ++ after_notifications)
-
-                  with {:ok, results} <- run_after_transaction_hooks({:ok, results}, query) do
-                    {:ok, results, count, calculations_at_runtime, calculations_in_query, query}
-                  end
-                else
-                  other ->
-                    other
-                    |> handle_failed_query(notify_callback, query)
-                    |> run_after_transaction_hooks(query)
-                end
-              end)
-            else
-              other ->
-                other
-                |> handle_failed_query(notify_callback, query)
-                |> run_after_transaction_hooks(query)
-            end
           end)
 
-        {:error, error} ->
-          error_result = {:error, error}
-          run_after_transaction_hooks(error_result, query)
-      end
-    else
-      {:ok, query} ->
-        {run_after_transaction_hooks({:error, query}, query), query}
+        calculations_in_query =
+          Enum.map(calculations_in_query, fn calc ->
+            add_calc_context(
+              calc,
+              opts[:actor],
+              opts[:authorize?],
+              query.tenant,
+              opts[:tracer],
+              query.domain,
+              query.resource,
+              source_context: query.context
+            )
+          end)
+
+        maybe_in_transaction(query, opts, fn notify_callback ->
+          with query_before_pagination <- query,
+               {query, calculations_at_runtime, calculations_in_query} <-
+                 Ash.Actions.Read.Calculations.deselect_known_forbidden_fields(
+                   query,
+                   calculations_at_runtime,
+                   calculations_in_query,
+                   source_fields
+                 ),
+               {:ok, data_layer_calculations} <-
+                 hydrate_calculations(query, calculations_in_query),
+               {:ok, query} <- hydrate_aggregates(query),
+               {:ok, query} <-
+                 hydrate_sort(
+                   query,
+                   opts[:actor],
+                   opts[:authorize?],
+                   query.tenant,
+                   opts[:tracer],
+                   query.domain
+                 ),
+               {:ok, query} <-
+                 hydrate_combinations(
+                   query,
+                   opts[:actor],
+                   opts[:authorize?],
+                   query.tenant,
+                   opts[:tracer],
+                   query.domain,
+                   query.resource,
+                   expand?: true,
+                   parent_stack: parent_stack_from_context(query.context),
+                   source_context: query.context
+                 ),
+               {:ok, query, data_layer_calculations, relationship_path_filters} <-
+                 authorize_related(
+                   query,
+                   pre_authorization_query,
+                   data_layer_calculations,
+                   opts
+                 ),
+               query <- Ash.Query.unset(query, :calculations),
+               {%{valid?: true} = query, before_notifications} <- run_before_action(query),
+               {:ok, count} <-
+                 fetch_count(
+                   query,
+                   query_before_pagination,
+                   relationship_path_filters,
+                   opts,
+                   true
+                 ) do
+            ensure_task_stopped(count, fn ->
+              with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
+                   :ok <- validate_combinations(query, calculations_at_runtime, query.load),
+                   {:ok, data_layer_query} <-
+                     Ash.Query.data_layer_query(query,
+                       data_layer_calculations: data_layer_calculations
+                     ),
+                   {{:ok, results}, query} <-
+                     run_query(
+                       set_phase(query, :executing),
+                       data_layer_query,
+                       %{
+                         actor: opts[:actor],
+                         tenant: query.tenant,
+                         authorize?: opts[:authorize?],
+                         domain: query.domain
+                       },
+                       !Keyword.has_key?(opts, :initial_data)
+                     )
+                     |> Helpers.rollback_if_in_transaction(
+                       query.resource,
+                       query
+                     ),
+                   :ok <- validate_get(results, query.action, query),
+                   {query, results} <- drop_pagination_extra(query, results, opts),
+                   results <- add_keysets(query, results, query.sort),
+                   {:ok, results} <- run_authorize_results(query, results),
+                   {:ok, results, after_notifications} <- run_after_action(query, results),
+                   {:ok, count} <- maybe_await(count, query.timeout) do
+                notify_callback.(query, before_notifications ++ after_notifications)
+
+                with {:ok, results} <- run_after_transaction_hooks({:ok, results}, query) do
+                  {:ok, results, count, calculations_at_runtime, calculations_in_query, query}
+                end
+              else
+                other ->
+                  other
+                  |> handle_failed_query(notify_callback, query)
+                  |> run_after_transaction_hooks(query)
+              end
+            end)
+          else
+            other ->
+              other
+              |> handle_failed_query(notify_callback, query)
+              |> run_after_transaction_hooks(query)
+          end
+        end)
 
       {:error, error} ->
-        {run_after_transaction_hooks({:error, error}, query), query}
+        error_result = {:error, error}
+        run_after_transaction_hooks(error_result, query)
     end
   end
+
+  defp with_async_limiter(query, %{context: %{private: %{async_limiter: limiter}}})
+       when is_pid(limiter),
+       do: Ash.Query.set_context(query, %{private: %{async_limiter: limiter}})
+
+  defp with_async_limiter(query, _query), do: query
 
   defp ensure_task_stopped(%Task{} = task, fun) do
     fun.()
