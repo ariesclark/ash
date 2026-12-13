@@ -63,8 +63,8 @@ defmodule Ash.Policy.Checker do
     end)
   end
 
-  def strict_check_scenarios(authorizer) do
-    case Ash.Policy.Policy.solve(authorizer) do
+  def strict_check_scenarios(authorizer, opts \\ []) do
+    case Ash.Policy.Policy.solve(authorizer, opts) do
       {:ok, value, authorizer} when is_boolean(value) ->
         {:ok, value, authorizer}
 

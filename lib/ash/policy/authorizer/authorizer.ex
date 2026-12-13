@@ -767,7 +767,7 @@ defmodule Ash.Policy.Authorizer do
     authorizer
     |> ensure_context_in_authorizer(context)
     |> get_policies()
-    |> strict_check_result()
+    |> strict_check_result(action_policies?: true)
     |> case do
       {:authorized, authorizer} ->
         log_successful_policy_breakdown(authorizer)
@@ -2154,9 +2154,9 @@ defmodule Ash.Policy.Authorizer do
     end)
   end
 
-  defp strict_check_result(authorizer, opts \\ []) do
+  defp strict_check_result(authorizer, opts) do
     %{authorizer | for_fields: opts[:for_fields]}
-    |> Checker.strict_check_scenarios()
+    |> Checker.strict_check_scenarios(action_policies?: opts[:action_policies?])
     |> handle_strict_check_result(opts)
   end
 

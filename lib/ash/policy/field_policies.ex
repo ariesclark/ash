@@ -62,8 +62,9 @@ defmodule Ash.Policy.FieldPolicies do
         |> Enum.with_index()
 
       {group_modules, state} =
-        Enum.map_reduce(groups, %{checks: %{}}, fn {{expression, policies, fields}, index},
-                                                   state ->
+        Enum.map_reduce(groups, %{checks: %{}, leaf: :slot}, fn {{expression, policies, fields},
+                                                                 index},
+                                                                state ->
           group_module = Module.concat(module, "Group#{index}")
           state = Map.merge(state, %{resource: resource, used: []})
           {body, state} = node(expression, true, state)
@@ -129,6 +130,14 @@ defmodule Ash.Policy.FieldPolicies do
     end
   end
 
+  @doc false
+  # The expression as code that folds its checks with the request's facts, as `fold_constants`
+  # does, giving `{value, authorizer}` (see `Ash.Policy.ActionPolicies`).
+  def fold_code(expression, resource) do
+    {body, _state} = node(expression, true, %{checks: %{}, resource: resource, leaf: :fact})
+    body
+  end
+
   # The expression as code that gives `{value, authorizer}`, where the value is a boolean or what
   # is left of the expression. It decides as `fold_constants` does, in the same order: an
   # `and`/`or` runs its right side only when its left side doesn't settle it.
@@ -139,6 +148,10 @@ defmodule Ash.Policy.FieldPolicies do
     else
       :error ->
         {quote(do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), var!(authorizer))),
+         state}
+
+      _ when state.leaf == :fact ->
+        {quote(do: Ash.Policy.Policy.fold_fact(unquote(Macro.escape(check)), var!(authorizer))),
          state}
 
       _ ->

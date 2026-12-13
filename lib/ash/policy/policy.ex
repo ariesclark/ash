@@ -123,11 +123,17 @@ defmodule Ash.Policy.Policy do
   @spec solve(authorizer :: Authorizer.t()) ::
           {:ok, boolean() | list(map), Authorizer.t()}
           | {:error, Authorizer.t(), Ash.Error.t() | :unsatisfiable}
-  def solve(authorizer) do
+  def solve(authorizer, opts \\ []) do
     check_context = check_context(authorizer)
 
     {expression, authorizer} =
-      build_requirements_expression(authorizer, check_context)
+      case opts[:action_policies?] && generated(authorizer) do
+        {module, facts} ->
+          generated_requirements_expression(module, facts, authorizer, check_context)
+
+        _ ->
+          build_requirements_expression(authorizer, check_context)
+      end
 
     case expression do
       expr when is_boolean(expr) ->
@@ -276,6 +282,49 @@ defmodule Ash.Policy.Policy do
     condition
     |> List.wrap()
     |> Enum.all?(fn check -> fetch_fact(facts, check) != {:ok, false} end)
+  end
+
+  # The module generated for the domain decides its resources' actions' policies (see
+  # `Ash.Policy.ActionPolicies`).
+  defp generated(%Authorizer{resource: resource, domain: domain, action: %{name: name}})
+       when not is_nil(domain),
+       do: Ash.Policy.ActionPolicies.decider(domain, resource, name)
+
+  defp generated(_authorizer), do: nil
+
+  # As `build_requirements_expression/2`, with the starting expression built and its checks
+  # folded by the code generated for the action.
+  defp generated_requirements_expression(module, facts, authorizer, check_context) do
+    authorizer = %{authorizer | facts: Map.merge(facts, authorizer.facts)}
+
+    {expression, authorizer} =
+      module.decide(authorizer.resource, authorizer.action.name, authorizer)
+
+    expression =
+      if is_boolean(expression) do
+        expression
+      else
+        expression
+        |> expand_invariants(check_context)
+        |> Expression.simplify()
+      end
+
+    {expression, %{authorizer | solver_statement: expression}}
+  end
+
+  @doc false
+  # The expression an action's policies start from, as `solve/1` builds it for `domain`, and the
+  # facts it adds. Used at compile time by `Ash.Policy.ActionPolicies`.
+  def action_expression(domain, resource, action) do
+    authorizer = %Authorizer{
+      resource: resource,
+      domain: domain,
+      action: action,
+      policies: Ash.Policy.Info.policies(domain, resource)
+    }
+
+    {expression, authorizer} = starting_expression(authorizer, %{resource: resource})
+    {expression, authorizer.facts}
   end
 
   @spec build_requirements_expression(
@@ -629,6 +678,17 @@ defmodule Ash.Policy.Policy do
     case fetch_or_strict_check_fact(authorizer, expression) do
       {:ok, result, authorizer} -> {result, authorizer}
       {:error, authorizer} -> {expression, authorizer}
+    end
+  end
+
+  @doc false
+  # The value of one check, as `fold_constants/2` gives it. Used by the code generated for each
+  # domain (see `Ash.Policy.ActionPolicies`).
+  @spec fold_fact(Check.ref(), Authorizer.t()) :: {Expression.t(Check.ref()), Authorizer.t()}
+  def fold_fact(check, authorizer) do
+    case fetch_or_strict_check_fact(authorizer, check) do
+      {:ok, result, authorizer} -> {result, authorizer}
+      {:error, authorizer} -> {check, authorizer}
     end
   end
 
