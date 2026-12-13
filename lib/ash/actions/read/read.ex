@@ -744,7 +744,23 @@ defmodule Ash.Actions.Read do
                    prepared
                    | query: with_async_limiter(prepared.query, query),
                      query_before_pagination:
-                       with_async_limiter(prepared.query_before_pagination, query)
+                       with_async_limiter(prepared.query_before_pagination, query),
+                     before_action:
+                       case prepared.before_action do
+                         {before_action_query, notifications} ->
+                           {with_async_limiter(before_action_query, query), notifications}
+
+                         nil ->
+                           nil
+                       end,
+                     statement:
+                       case prepared.statement do
+                         {:ok, statement_query, data_layer_query} ->
+                           {:ok, with_async_limiter(statement_query, query), data_layer_query}
+
+                         other ->
+                           other
+                       end
                  }}
               end
 
@@ -768,8 +784,9 @@ defmodule Ash.Actions.Read do
                   calculations_in_query: calculations_in_query,
                   data_layer_calculations: data_layer_calculations,
                   relationship_path_filters: relationship_path_filters
-                }} <- prepared,
-               {%{valid?: true} = query, before_notifications} <- run_before_action(query),
+                } = prepared} <- prepared,
+               {%{valid?: true} = query, before_notifications} <-
+                 prepared.before_action || run_before_action(query),
                {:ok, count} <-
                  fetch_count(
                    query,
@@ -779,12 +796,15 @@ defmodule Ash.Actions.Read do
                    true
                  ) do
             ensure_task_stopped(count, fn ->
-              with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
-                   :ok <- validate_combinations(query, calculations_at_runtime, query.load),
-                   {:ok, data_layer_query} <-
-                     Ash.Query.data_layer_query(query,
-                       data_layer_calculations: data_layer_calculations
-                     ),
+              with {:ok, query, data_layer_query} <-
+                     prepared.statement ||
+                       build_data_layer_query(
+                         query,
+                         action,
+                         calculations_at_runtime,
+                         data_layer_calculations,
+                         opts
+                       ),
                    {{:ok, results}, query} <-
                      run_query(
                        set_phase(query, :executing),
@@ -925,15 +945,61 @@ defmodule Ash.Actions.Read do
              data_layer_calculations,
              opts
            ) do
+      query = Ash.Query.unset(query, :calculations)
+
+      {before_action, statement} =
+        if query.before_action == [] do
+          before_action = run_before_action(query)
+
+          statement =
+            case before_action do
+              {%{valid?: true} = query, _notifications} ->
+                build_data_layer_query(
+                  query,
+                  query.action,
+                  calculations_at_runtime,
+                  data_layer_calculations,
+                  opts
+                )
+
+              _ ->
+                nil
+            end
+
+          {before_action, statement}
+        else
+          {nil, nil}
+        end
+
       {:ok,
        %{
-         query: Ash.Query.unset(query, :calculations),
+         query: query,
          query_before_pagination: query_before_pagination,
          calculations_at_runtime: calculations_at_runtime,
          calculations_in_query: calculations_in_query,
          data_layer_calculations: data_layer_calculations,
-         relationship_path_filters: relationship_path_filters
+         relationship_path_filters: relationship_path_filters,
+         before_action: before_action,
+         statement: statement
        }}
+    end
+  end
+
+  # The data layer query of a read whose before_action hooks have run, paginated.
+  defp build_data_layer_query(
+         query,
+         action,
+         calculations_at_runtime,
+         data_layer_calculations,
+         opts
+       ) do
+    with {:ok, query} <- paginate(query, action, opts[:skip_pagination?]),
+         :ok <- validate_combinations(query, calculations_at_runtime, query.load),
+         {:ok, data_layer_query} <-
+           Ash.Query.data_layer_query(query,
+             data_layer_calculations: data_layer_calculations
+           ) do
+      {:ok, query, data_layer_query}
     end
   end
 
