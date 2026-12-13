@@ -1171,15 +1171,21 @@ defmodule Ash.Actions.Read do
 
   defp with_async_limiter(query, %{context: %{private: %{async_limiter: limiter}}})
        when is_pid(limiter),
-       do: Ash.Query.set_context(query, %{private: %{async_limiter: limiter}})
+       do: put_private(query, :async_limiter, limiter)
 
   defp with_async_limiter(query, _query), do: query
+
+  # `query` with one private context value replaced, as `Ash.Query.set_context/2` would set it,
+  # without merging the rest of its context.
+  defp put_private(%{context: context} = query, key, value) do
+    %{query | context: Map.put(context, :private, Map.put(context[:private] || %{}, key, value))}
+  end
 
   @doc false
   # A captured read as `actor` would have built it, where its data layer query doesn't depend on
   # the actor: the actor in its options, its queries' context and its calculations' context.
   def rebind_captured_actor(captured, actor) do
-    set_actor = &Ash.Query.set_context(&1, %{private: %{actor: actor}})
+    set_actor = &put_private(&1, :actor, actor)
 
     rebind_calculation = fn calculation ->
       %{calculation | context: %{calculation.context | actor: actor}}
@@ -1276,7 +1282,7 @@ defmodule Ash.Actions.Read do
                authorize?: opts[:authorize?],
                domain: query.domain
              },
-             true
+             false
            )
            |> Helpers.rollback_if_in_transaction(query.resource, query),
          {:ok, rows} <- finish_fused(plan, rows) do
@@ -1377,8 +1383,8 @@ defmodule Ash.Actions.Read do
   def rebind_fused_actor(plan, actor) do
     %{
       plan
-      | query: Ash.Query.set_context(plan.query, %{private: %{actor: actor}}),
-        run_query: Ash.Query.set_context(plan.run_query, %{private: %{actor: actor}}),
+      | query: put_private(plan.query, :actor, actor),
+        run_query: put_private(plan.run_query, :actor, actor),
         runtime: Enum.map(plan.runtime, &%{&1 | context: %{&1.context | actor: actor}}),
         calculations_in_query:
           Enum.map(plan.calculations_in_query, &%{&1 | context: %{&1.context | actor: actor}})
@@ -2211,7 +2217,7 @@ defmodule Ash.Actions.Read do
               result
           end
 
-        query.timeout ->
+        query.timeout not in [nil, :infinity] ->
           Ash.ProcessHelpers.task_with_timeout(
             fn ->
               func.(&notify_or_store(&1, &2, notify?))

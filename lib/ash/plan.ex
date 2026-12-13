@@ -1053,10 +1053,9 @@ defmodule Ash.Plan do
            {:ok, nil_fallback} <- nil_fields(compile, compiled, base, built, bindings) do
         finish = Ash.Actions.Read.finish_plan(built.captured)
 
-        # Only Ash's general finish reads the rest of the pipeline's state.
         {:ok,
          %{
-           captured: if(finish == :general, do: built.captured),
+           captured: built.captured,
            finish: finish,
            field_policies:
              if(match?({:fused, %{runtime: []}}, finish),
