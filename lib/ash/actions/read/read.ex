@@ -6,6 +6,7 @@ defmodule Ash.Actions.Read do
   @moduledoc false
 
   alias Ash.Actions.Helpers
+  alias Ash.Actions.Read.Plan
   alias Ash.Actions.Read.RelatedAuthorization
   alias Ash.Error.Invalid.{LimitRequired, NonCountableAction, PaginationRequired}
   alias Ash.Filter
@@ -274,6 +275,17 @@ defmodule Ash.Actions.Read do
   end
 
   defp do_run(query, action, opts) do
+    case plan(query, action, opts) do
+      {:ok, plan} -> run_plan(plan)
+      {:error, error} -> {:error, error}
+    end
+  end
+
+  @doc false
+  # Everything a read decides before it touches the data layer: the action's preparations, field
+  # level authorization, pagination, which calculations run in the query and which after it, and
+  # what is selected.
+  def plan(query, action, opts) do
     {query, opts} =
       if opts[:unsafe_no_authorize?] do
         {Ash.Query.set_context(query, %{private: %{authorize?: false}}),
@@ -453,117 +465,139 @@ defmodule Ash.Actions.Read do
             Ash.Query.ensure_selected(query, source_fields)
           end
 
-        {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
+        {:ok,
+         %Plan{
+           query: query,
+           initial_query: initial_query,
+           opts: opts,
+           calculations_at_runtime: calculations_at_runtime,
+           calculations_in_query: calculations_in_query,
+           source_fields: source_fields,
+           missing_pkeys?: missing_pkeys?
+         }}
+    end
+  end
 
-        if opts[:data_layer_query?] do
-          data_layer_query(
+  @doc false
+  # Runs a read as `plan/3` planned it.
+  def run_plan(%Plan{
+        query: query,
+        initial_query: initial_query,
+        opts: opts,
+        calculations_at_runtime: calculations_at_runtime,
+        calculations_in_query: calculations_in_query,
+        source_fields: source_fields,
+        missing_pkeys?: missing_pkeys?
+      }) do
+    {query, stop?} = add_async_limiter(query, calculations_at_runtime, opts)
+
+    if opts[:data_layer_query?] do
+      data_layer_query(
+        query,
+        calculations_at_runtime,
+        calculations_in_query,
+        source_fields,
+        opts
+      )
+    else
+      try do
+        data_result =
+          if opts[:initial_data] do
+            load(
+              opts[:initial_data],
+              query,
+              calculations_at_runtime,
+              calculations_in_query,
+              missing_pkeys?,
+              opts
+            )
+          else
+            do_read(
+              query,
+              calculations_at_runtime,
+              calculations_in_query,
+              source_fields,
+              opts
+            )
+          end
+
+        {data_result, query_ran} =
+          case data_result do
+            {:ok, _result, _count, _calculations_at_runtime, _calculations_in_query, query} =
+                data_result ->
+              {data_result, query}
+
+            {{:error, _} = data_result, query} ->
+              {data_result, query}
+
+            data_result ->
+              {data_result, query}
+          end
+
+        query = Ash.Query.set_context(query, %{shared: query_ran.context[:shared]})
+
+        with {:ok, data, count, calculations_at_runtime, calculations_in_query, new_query} <-
+               data_result,
+             data = add_read_metadata(data, new_query),
+             {:ok, data} <-
+               load_through_attributes(
+                 data,
+                 %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
+                 query.domain,
+                 opts[:actor],
+                 opts[:tracer],
+                 opts[:authorize?]
+               ),
+             {:ok, data} <-
+               load_relationships(data, query, opts),
+             {:ok, data} <-
+               Ash.Actions.Read.Calculations.run(
+                 data,
+                 query,
+                 calculations_at_runtime,
+                 calculations_in_query
+               ),
+             {:ok, data} <-
+               load_through_attributes(
+                 data,
+                 %{
+                   query
+                   | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
+                     load_through: Map.drop(query.load_through || %{}, [:attribute, :aggregate])
+                 },
+                 query.domain,
+                 opts[:actor],
+                 opts[:tracer],
+                 opts[:authorize?],
+                 false
+               ) do
+          data
+          |> Helpers.restrict_field_access(query)
+          |> add_read_metadata(new_query)
+          |> attach_fields(opts[:initial_data], initial_query, query, missing_pkeys?)
+          |> cleanup_field_auth(query)
+          |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
+          |> add_page(
+            query.action,
+            count,
+            query.sort,
             query,
-            calculations_at_runtime,
-            calculations_in_query,
-            source_fields,
+            new_query,
             opts
           )
+          |> add_query(query, opts)
         else
-          try do
-            data_result =
-              if opts[:initial_data] do
-                load(
-                  opts[:initial_data],
-                  query,
-                  calculations_at_runtime,
-                  calculations_in_query,
-                  missing_pkeys?,
-                  opts
-                )
-              else
-                do_read(
-                  query,
-                  calculations_at_runtime,
-                  calculations_in_query,
-                  source_fields,
-                  opts
-                )
-              end
+          {:error, %Ash.Query{errors: errors} = query} ->
+            {:error, Ash.Error.to_error_class(errors, query: query)}
 
-            {data_result, query_ran} =
-              case data_result do
-                {:ok, _result, _count, _calculations_at_runtime, _calculations_in_query, query} =
-                    data_result ->
-                  {data_result, query}
-
-                {{:error, _} = data_result, query} ->
-                  {data_result, query}
-
-                data_result ->
-                  {data_result, query}
-              end
-
-            query = Ash.Query.set_context(query, %{shared: query_ran.context[:shared]})
-
-            with {:ok, data, count, calculations_at_runtime, calculations_in_query, new_query} <-
-                   data_result,
-                 data = add_read_metadata(data, new_query),
-                 {:ok, data} <-
-                   load_through_attributes(
-                     data,
-                     %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
-                     query.domain,
-                     opts[:actor],
-                     opts[:tracer],
-                     opts[:authorize?]
-                   ),
-                 {:ok, data} <-
-                   load_relationships(data, query, opts),
-                 {:ok, data} <-
-                   Ash.Actions.Read.Calculations.run(
-                     data,
-                     query,
-                     calculations_at_runtime,
-                     calculations_in_query
-                   ),
-                 {:ok, data} <-
-                   load_through_attributes(
-                     data,
-                     %{
-                       query
-                       | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
-                         load_through:
-                           Map.drop(query.load_through || %{}, [:attribute, :aggregate])
-                     },
-                     query.domain,
-                     opts[:actor],
-                     opts[:tracer],
-                     opts[:authorize?],
-                     false
-                   ) do
-              data
-              |> Helpers.restrict_field_access(query)
-              |> add_read_metadata(new_query)
-              |> attach_fields(opts[:initial_data], initial_query, query, missing_pkeys?)
-              |> cleanup_field_auth(query)
-              |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
-              |> add_page(
-                query.action,
-                count,
-                query.sort,
-                query,
-                new_query,
-                opts
-              )
-              |> add_query(query, opts)
-            else
-              {:error, %Ash.Query{errors: errors} = query} ->
-                {:error, Ash.Error.to_error_class(errors, query: query)}
-
-              {:error, error} ->
-                {:error, Ash.Error.to_error_class(error, query: query)}
-            end
-          after
-            if stop? do
-              Agent.stop(query.context[:private][:async_limiter])
-            end
-          end
+          {:error, error} ->
+            {:error, Ash.Error.to_error_class(error, query: query)}
         end
+      after
+        if stop? do
+          Agent.stop(query.context[:private][:async_limiter])
+        end
+      end
     end
   end
 
