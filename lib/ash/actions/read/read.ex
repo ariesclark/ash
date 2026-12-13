@@ -335,6 +335,67 @@ defmodule Ash.Actions.Read do
     end
   end
 
+  # A prepared read with how it finishes, decided once its statement is built: `finish_plan/1`'s
+  # answer, or nil where running it takes a count.
+  defp with_finish(
+         {:ok,
+          %{
+            before_action: {_, before_notifications},
+            statement: {:ok, statement_query, _data_layer_query}
+          } = prepared},
+         run_query,
+         opts
+       ) do
+    finish =
+      if !counts?(statement_query) do
+        finish_plan(%{
+          query: statement_query,
+          run_query: run_query,
+          opts: opts,
+          calculations_at_runtime: prepared.calculations_at_runtime,
+          calculations_in_query: prepared.calculations_in_query,
+          before_notifications: before_notifications,
+          count: {:ok, nil}
+        })
+      end
+
+    {:ok, Map.put(prepared, :finish, finish)}
+  end
+
+  defp with_finish(prepared, _run_query, _opts), do: prepared
+
+  @doc false
+  # Runs a read `Ash.Plan` planned: `captured` as `capture/3` built it, `finish` as
+  # `finish_plan/1` decided it, and `fetch`, which runs its compiled statement.
+  def run_captured(captured, finish, fetch) do
+    statement_query = captured.query
+
+    run_plan(%Plan{
+      query: captured.run_query,
+      initial_query: captured.initial_query,
+      opts: captured.opts,
+      calculations_at_runtime: captured.calculations_at_runtime,
+      calculations_in_query: captured.calculations_in_query,
+      source_fields: nil,
+      missing_pkeys?: captured.missing_pkeys?,
+      authorized:
+        {:ok, captured.run_query, captured.run_query,
+         {:prepared,
+          {:ok,
+           %{
+             query: statement_query,
+             query_before_pagination: statement_query,
+             calculations_at_runtime: captured.calculations_at_runtime,
+             calculations_in_query: captured.calculations_in_query,
+             data_layer_calculations: [],
+             relationship_path_filters: %{},
+             before_action: {statement_query, captured.before_notifications},
+             statement: {:ok, statement_query, {:compiled, fetch}},
+             finish: finish
+           }}}}
+    })
+  end
+
   defp hooks?(query) do
     query.before_action != [] or query.around_transaction != [] or
       query.before_transaction != [] or query.after_transaction != []
@@ -548,14 +609,15 @@ defmodule Ash.Actions.Read do
                 prepared =
                   if authorized_query.before_transaction == [] do
                     {:prepared,
-                     prepare_data_layer_query(
-                       authorized_query,
+                     authorized_query
+                     |> prepare_data_layer_query(
                        pre_authorization_query,
                        calculations_at_runtime,
                        calculations_in_query,
                        source_fields,
                        opts
-                     )}
+                     )
+                     |> with_finish(query, opts)}
                   end
 
                 {:ok, authorized_query, pre_authorization_query, prepared}
@@ -883,43 +945,60 @@ defmodule Ash.Actions.Read do
                    true
                  ) do
             ensure_task_stopped(count, fn ->
-              with {:ok, query, data_layer_query} <-
-                     prepared.statement ||
-                       build_data_layer_query(
-                         query,
-                         action,
-                         calculations_at_runtime,
-                         data_layer_calculations,
-                         opts
-                       ) do
-                captured = %{
-                  query: query,
-                  data_layer_query: data_layer_query,
-                  calculations_at_runtime: calculations_at_runtime,
-                  calculations_in_query: calculations_in_query,
-                  before_notifications: before_notifications,
-                  count: count
-                }
-
-                case finish_plan(
-                       Map.merge(captured, %{opts: opts, run_query: opts[:ash_run_query]})
+              case prepared.statement ||
+                     build_data_layer_query(
+                       query,
+                       action,
+                       calculations_at_runtime,
+                       data_layer_calculations,
+                       opts
                      ) do
-                  {:fused, plan} ->
-                    run_fused(data_layer_query, plan, query, notify_callback, opts)
+                {:ok, query, data_layer_query} ->
+                  captured = %{
+                    query: query,
+                    data_layer_query: data_layer_query,
+                    calculations_at_runtime: calculations_at_runtime,
+                    calculations_in_query: calculations_in_query,
+                    before_notifications: before_notifications,
+                    count: count
+                  }
 
-                  :general ->
-                    run_query_and_finish(
-                      data_layer_query,
-                      query,
-                      calculations_at_runtime,
-                      calculations_in_query,
-                      before_notifications,
-                      count,
-                      notify_callback,
-                      opts
-                    )
-                end
-              else
+                  finish =
+                    case prepared[:finish] do
+                      nil ->
+                        finish_plan(
+                          Map.merge(captured, %{opts: opts, run_query: opts[:ash_run_query]})
+                        )
+
+                      {:fused, plan} ->
+                        {:fused,
+                         %{
+                           plan
+                           | query: with_async_limiter(plan.query, query),
+                             run_query: with_async_limiter(plan.run_query, query)
+                         }}
+
+                      :general ->
+                        :general
+                    end
+
+                  case finish do
+                    {:fused, plan} ->
+                      run_fused(data_layer_query, plan, query, notify_callback, opts)
+
+                    :general ->
+                      run_query_and_finish(
+                        data_layer_query,
+                        query,
+                        calculations_at_runtime,
+                        calculations_in_query,
+                        before_notifications,
+                        count,
+                        notify_callback,
+                        opts
+                      )
+                  end
+
                 other ->
                   other
                   |> handle_failed_query(notify_callback, query)
@@ -1326,34 +1405,6 @@ defmodule Ash.Actions.Read do
   defp put_literal({name, nil, value}, rows),
     do:
       Enum.map(rows, fn row -> %{row | calculations: Map.put(row.calculations, name, value)} end)
-
-  @doc false
-  # Finishes a read `Ash.Plan.Capture` captured, with rows `fetch` returns in place of
-  # its data layer query.
-  def finish_captured(captured, fetch) do
-    opts = captured.opts
-
-    {query, stop?} = add_async_limiter(captured.query, captured.calculations_at_runtime, opts)
-
-    try do
-      query
-      |> maybe_in_transaction(opts, fn notify_callback ->
-        run_query_and_finish(
-          {:compiled, fetch},
-          query,
-          captured.calculations_at_runtime,
-          captured.calculations_in_query,
-          captured.before_notifications,
-          captured.count,
-          notify_callback,
-          opts
-        )
-      end)
-      |> finish_run(captured.run_query, captured.initial_query, captured.missing_pkeys?, opts)
-    after
-      if stop?, do: Agent.stop(query.context.private.async_limiter)
-    end
-  end
 
   @doc false
   # Runs a read's data layer query and what follows it inside `do_read/5`: `get?` checks,

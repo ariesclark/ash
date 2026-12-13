@@ -756,29 +756,28 @@ defmodule Ash.Plan do
         input -> input_value(inputs, input)
       end)
 
-    case variant.finish do
-      {:fused, plan} ->
-        plan =
-          plan
-          |> skip_forbidden_calculations(:runtime, variant.field_policies, inputs.facts)
-          |> Ash.Actions.Read.rebind_fused_actor(inputs.actor)
+    finish =
+      case variant.finish do
+        {:fused, plan} ->
+          {:fused,
+           plan
+           |> skip_forbidden_calculations(:runtime, variant.field_policies, inputs.facts)
+           |> Ash.Actions.Read.rebind_fused_actor(inputs.actor)}
 
-        with {:ok, rows} <- Ash.DataLayer.run_compiled_query(variant.compiled, params, resource) do
-          Ash.Actions.Read.finish_fused(plan, rows)
-        end
+        :general ->
+          :general
+      end
 
-      :general ->
-        variant.captured
-        |> skip_forbidden_calculations(
-          :calculations_at_runtime,
-          variant.field_policies,
-          inputs.facts
-        )
-        |> Ash.Actions.Read.rebind_captured_actor(inputs.actor)
-        |> Ash.Actions.Read.finish_captured(fn ->
-          Ash.DataLayer.run_compiled_query(variant.compiled, params, resource)
-        end)
-    end
+    variant.captured
+    |> skip_forbidden_calculations(
+      :calculations_at_runtime,
+      variant.field_policies,
+      inputs.facts
+    )
+    |> Ash.Actions.Read.rebind_captured_actor(inputs.actor)
+    |> Ash.Actions.Read.run_captured(finish, fn ->
+      Ash.DataLayer.run_compiled_query(variant.compiled, params, resource)
+    end)
   end
 
   # A field policy the request alone decides is settled by the run's facts before any row is

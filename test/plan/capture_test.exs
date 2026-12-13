@@ -114,7 +114,7 @@ defmodule Ash.Test.Plan.CaptureTest do
     assert {:ok, captured} = Capture.build(query, actor: alice)
 
     rows = fn -> Ash.DataLayer.run_query(captured.data_layer_query, Post) end
-    assert {:ok, results} = Ash.Actions.Read.finish_captured(captured, rows)
+    assert {:ok, results} = Ash.Actions.Read.run_captured(captured, :general, rows)
 
     assert Enum.map(results, &{&1.title, &1.secret, &1.shout, &1.author.name}) ==
              [
