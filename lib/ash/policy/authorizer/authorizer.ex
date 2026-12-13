@@ -1526,17 +1526,15 @@ defmodule Ash.Policy.Authorizer do
   def add_calculations(query_or_changeset, authorizer, context) do
     authorizer = ensure_context_in_authorizer(authorizer, context)
 
-    if Ash.Policy.Info.field_policies(query_or_changeset.resource) == [] do
+    resource = query_or_changeset.resource
+
+    if Spark.Dsl.Extension.get_persisted(resource, :fields_to_field_policies, %{}) == %{} do
       # If there are no field policies, access is allowed by default
       # and we don't need to add any calculations
       {:ok, query_or_changeset, authorizer}
     else
-      only_public? =
-        case Ash.Policy.Info.private_fields_policy(query_or_changeset.resource) do
-          :include -> false
-          :show -> true
-          :hide -> false
-        end
+      field_policies = Ash.Policy.FieldPolicies.module(resource)
+      only_public? = field_policies.only_public?()
 
       accessing_fields =
         case query_or_changeset do
@@ -1551,10 +1549,7 @@ defmodule Ash.Policy.Authorizer do
             )
         end
 
-      pkey = Ash.Resource.Info.primary_key(query_or_changeset.resource)
-
-      resource = query_or_changeset.resource
-      field_policies = Ash.Policy.FieldPolicies.module(resource)
+      pkey = field_policies.primary_key()
 
       accessing_fields
       # primary keys are always accessible
@@ -1563,7 +1558,7 @@ defmodule Ash.Policy.Authorizer do
       |> Enum.reduce(
         {query_or_changeset, authorizer},
         fn {group, fields}, {query_or_changeset, authorizer} ->
-          policies = Ash.Policy.Info.field_policies_for_field(resource, hd(fields))
+          policies = if group, do: group.policies()
 
           {expr, authorizer} =
             case Ash.Policy.FieldPolicies.decide(

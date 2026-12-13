@@ -73,6 +73,7 @@ defmodule Ash.Policy.FieldPolicies do
             quote do
               @moduledoc unquote(group_doc(policies))
               unquote(if used != [], do: quote(do: import(unquote(module), only: unquote(used))))
+              def policies, do: unquote(Macro.escape(policies))
               def decide(var!(authorizer)), do: unquote(body)
             end
 
@@ -92,6 +93,11 @@ defmodule Ash.Policy.FieldPolicies do
       contents =
         quote do
           @moduledoc false
+          def primary_key, do: unquote(Ash.Resource.Info.primary_key(resource))
+
+          def only_public?,
+            do: unquote(Ash.Policy.Info.private_fields_policy(resource) == :show)
+
           unquote_splicing(group_clauses)
           def group(_field), do: nil
 
