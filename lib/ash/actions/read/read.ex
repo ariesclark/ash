@@ -467,7 +467,26 @@ defmodule Ash.Actions.Read do
 
         authorized =
           if !opts[:initial_data] and !opts[:data_layer_query?] do
-            authorize_read(query, opts)
+            case authorize_read(query, opts) do
+              {:ok, authorized_query, pre_authorization_query} ->
+                prepared =
+                  if authorized_query.before_transaction == [] do
+                    {:prepared,
+                     prepare_data_layer_query(
+                       authorized_query,
+                       pre_authorization_query,
+                       calculations_at_runtime,
+                       calculations_in_query,
+                       source_fields,
+                       opts
+                     )}
+                  end
+
+                {:ok, authorized_query, pre_authorization_query, prepared}
+
+              {:error, error} ->
+                {:error, error}
+            end
           end
 
         {:ok,
@@ -705,7 +724,7 @@ defmodule Ash.Actions.Read do
 
   defp do_read(
          query,
-         {:ok, authorized_query, pre_authorization_query},
+         {:ok, authorized_query, pre_authorization_query, prepared},
          calculations_at_runtime,
          calculations_in_query,
          source_fields,
@@ -716,90 +735,40 @@ defmodule Ash.Actions.Read do
 
     case run_before_transaction_hooks(query) do
       {:ok, query} ->
-        # Update calculation contexts with any context changes from before_transaction hooks
-        query =
-          add_calc_context_to_query(
-            query,
-            opts[:actor],
-            opts[:authorize?],
-            query.tenant,
-            opts[:tracer],
-            query.domain,
-            expand?: false,
-            parent_stack: parent_stack_from_context(query.context),
-            source_context: query.context
-          )
+        prepared =
+          case prepared do
+            {:prepared, prepared} when query.before_transaction == [] ->
+              with {:ok, prepared} <- prepared do
+                {:ok,
+                 %{
+                   prepared
+                   | query: with_async_limiter(prepared.query, query),
+                     query_before_pagination:
+                       with_async_limiter(prepared.query_before_pagination, query)
+                 }}
+              end
 
-        calculations_at_runtime =
-          Enum.map(calculations_at_runtime, fn calc ->
-            add_calc_context(
-              calc,
-              opts[:actor],
-              opts[:authorize?],
-              query.tenant,
-              opts[:tracer],
-              query.domain,
-              query.resource,
-              source_context: query.context
-            )
-          end)
-
-        calculations_in_query =
-          Enum.map(calculations_in_query, fn calc ->
-            add_calc_context(
-              calc,
-              opts[:actor],
-              opts[:authorize?],
-              query.tenant,
-              opts[:tracer],
-              query.domain,
-              query.resource,
-              source_context: query.context
-            )
-          end)
+            _ ->
+              prepare_data_layer_query(
+                query,
+                pre_authorization_query,
+                calculations_at_runtime,
+                calculations_in_query,
+                source_fields,
+                opts
+              )
+          end
 
         maybe_in_transaction(query, opts, fn notify_callback ->
-          with query_before_pagination <- query,
-               {query, calculations_at_runtime, calculations_in_query} <-
-                 Ash.Actions.Read.Calculations.deselect_known_forbidden_fields(
-                   query,
-                   calculations_at_runtime,
-                   calculations_in_query,
-                   source_fields
-                 ),
-               {:ok, data_layer_calculations} <-
-                 hydrate_calculations(query, calculations_in_query),
-               {:ok, query} <- hydrate_aggregates(query),
-               {:ok, query} <-
-                 hydrate_sort(
-                   query,
-                   opts[:actor],
-                   opts[:authorize?],
-                   query.tenant,
-                   opts[:tracer],
-                   query.domain
-                 ),
-               {:ok, query} <-
-                 hydrate_combinations(
-                   query,
-                   opts[:actor],
-                   opts[:authorize?],
-                   query.tenant,
-                   opts[:tracer],
-                   query.domain,
-                   query.resource,
-                   expand?: true,
-                   parent_stack: parent_stack_from_context(query.context),
-                   source_context: query.context
-                 ),
-               {:ok, query, data_layer_calculations, relationship_path_filters} <-
-                 authorize_related(
-                   query,
-                   pre_authorization_query,
-                   data_layer_calculations,
-                   opts
-                 ),
-               query <- Ash.Query.unset(query, :calculations),
+          with {:ok,
+                %{
+                  query: query,
+                  query_before_pagination: query_before_pagination,
+                  calculations_at_runtime: calculations_at_runtime,
+                  calculations_in_query: calculations_in_query,
+                  data_layer_calculations: data_layer_calculations,
+                  relationship_path_filters: relationship_path_filters
+                }} <- prepared,
                {%{valid?: true} = query, before_notifications} <- run_before_action(query),
                {:ok, count} <-
                  fetch_count(
@@ -861,6 +830,110 @@ defmodule Ash.Actions.Read do
       {:error, error} ->
         error_result = {:error, error}
         run_after_transaction_hooks(error_result, query)
+    end
+  end
+
+  # What a read decides after its before_transaction hooks: the calculations and aggregates the data
+  # layer computes, and the related-authorization filters, ready for its before_action hooks.
+  defp prepare_data_layer_query(
+         query,
+         pre_authorization_query,
+         calculations_at_runtime,
+         calculations_in_query,
+         source_fields,
+         opts
+       ) do
+    # Update calculation contexts with any context changes from before_transaction hooks
+    query =
+      add_calc_context_to_query(
+        query,
+        opts[:actor],
+        opts[:authorize?],
+        query.tenant,
+        opts[:tracer],
+        query.domain,
+        expand?: false,
+        parent_stack: parent_stack_from_context(query.context),
+        source_context: query.context
+      )
+
+    calculations_at_runtime =
+      Enum.map(calculations_at_runtime, fn calc ->
+        add_calc_context(
+          calc,
+          opts[:actor],
+          opts[:authorize?],
+          query.tenant,
+          opts[:tracer],
+          query.domain,
+          query.resource,
+          source_context: query.context
+        )
+      end)
+
+    calculations_in_query =
+      Enum.map(calculations_in_query, fn calc ->
+        add_calc_context(
+          calc,
+          opts[:actor],
+          opts[:authorize?],
+          query.tenant,
+          opts[:tracer],
+          query.domain,
+          query.resource,
+          source_context: query.context
+        )
+      end)
+
+    with query_before_pagination <- query,
+         {query, calculations_at_runtime, calculations_in_query} <-
+           Ash.Actions.Read.Calculations.deselect_known_forbidden_fields(
+             query,
+             calculations_at_runtime,
+             calculations_in_query,
+             source_fields
+           ),
+         {:ok, data_layer_calculations} <-
+           hydrate_calculations(query, calculations_in_query),
+         {:ok, query} <- hydrate_aggregates(query),
+         {:ok, query} <-
+           hydrate_sort(
+             query,
+             opts[:actor],
+             opts[:authorize?],
+             query.tenant,
+             opts[:tracer],
+             query.domain
+           ),
+         {:ok, query} <-
+           hydrate_combinations(
+             query,
+             opts[:actor],
+             opts[:authorize?],
+             query.tenant,
+             opts[:tracer],
+             query.domain,
+             query.resource,
+             expand?: true,
+             parent_stack: parent_stack_from_context(query.context),
+             source_context: query.context
+           ),
+         {:ok, query, data_layer_calculations, relationship_path_filters} <-
+           authorize_related(
+             query,
+             pre_authorization_query,
+             data_layer_calculations,
+             opts
+           ) do
+      {:ok,
+       %{
+         query: Ash.Query.unset(query, :calculations),
+         query_before_pagination: query_before_pagination,
+         calculations_at_runtime: calculations_at_runtime,
+         calculations_in_query: calculations_in_query,
+         data_layer_calculations: data_layer_calculations,
+         relationship_path_filters: relationship_path_filters
+       }}
     end
   end
 
