@@ -11,6 +11,9 @@ defmodule Ash.Resource.Preparation.Build do
   def temporal_safe?(_opts), do: true
 
   @impl true
+  def compile_dependencies(opts), do: Ash.Plan.static_options(opts)
+
+  @impl true
   def prepare(query, opts, _context) do
     Ash.Query.build(query, opts[:options] || [])
   end

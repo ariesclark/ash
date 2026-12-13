@@ -801,6 +801,11 @@ defmodule Ash.Actions.Helpers do
     )
   end
 
+  @doc false
+  def runtime_types?(query, attributes?) do
+    runtime_attributes(query, attributes?) != [] or runtime_calculations(query) != []
+  end
+
   defp runtime_attributes(query, true) do
     case query.select do
       nil ->

@@ -848,6 +848,11 @@ defmodule Ash.Query do
       type: :map,
       doc:
         "A map of context to set on the query. This will be merged with any context set on the query itself."
+    ],
+    plan: [
+      type: :any,
+      doc:
+        "A read of this action compiled by `Ash.Plan.build_action/3`, or one for each value of `authorize?`. A read it covers takes the compiled path, with the same results."
     ]
   ]
 
@@ -961,14 +966,66 @@ defmodule Ash.Query do
           |> cast_params(action, args, opts)
           |> set_argument_defaults(action)
           |> require_arguments(action)
-          |> run_preparations(action, opts[:actor], opts[:authorize?], opts[:tracer], metadata)
-          |> add_action_filters(action, opts[:actor])
+          |> prepare(action, opts, metadata)
           |> Map.put(:__validated_for_action__, action_name)
         end
       end
     else
       raise_no_action(query.resource, action_name)
     end
+  end
+
+  # With `plan:`, a query its plan covers leaves its preparations to `Ash.Plan`, which
+  # runs them only when the read doesn't take the compiled path.
+  defp prepare(query, action, opts, metadata) do
+    case opts[:plan] && Ash.Plan.plan(opts[:plan], query, opts) do
+      {:ok, plan} ->
+        # A planned read's preparations only depend on its inputs and never change its
+        # arguments, so its validations can run before them, on the arguments it was given.
+        query
+        |> run_preparations(
+          action,
+          opts[:actor],
+          opts[:authorize?],
+          opts[:tracer],
+          metadata,
+          :validations
+        )
+        |> put_context(:private, %{read_plan: plan})
+
+      _ ->
+        query
+        |> run_preparations(action, opts[:actor], opts[:authorize?], opts[:tracer], metadata)
+        |> add_action_filters(action, opts[:actor])
+    end
+  end
+
+  @doc false
+  # The preparations and action filters a query planned by `for_read/4` held back.
+  def prepare_for_action(query) do
+    private = query.context[:private] || %{}
+
+    metadata = fn ->
+      %{
+        resource_short_name: Ash.Resource.Info.short_name(query.resource),
+        resource: query.resource,
+        actor: private[:actor],
+        tenant: query.tenant,
+        action: query.action.name,
+        authorize?: private[:authorize?]
+      }
+    end
+
+    query
+    |> run_preparations(
+      query.action,
+      private[:actor],
+      private[:authorize?],
+      private[:tracer],
+      metadata,
+      :preparations
+    )
+    |> add_action_filters(query.action, private[:actor])
   end
 
   @doc """
@@ -1122,7 +1179,9 @@ defmodule Ash.Query do
   defp has_key?(map, key) when is_map(map), do: Map.has_key?(map, key)
   defp has_key?(keyword, key), do: Keyword.has_key?(keyword, key)
 
-  defp run_preparations(query, action, actor, authorize?, tracer, metadata) do
+  # `only` is `:all`, `:validations` or `:preparations`. A planned read's build runs only the
+  # preparations: its validations change nothing in the query, and run on every read.
+  defp run_preparations(query, action, actor, authorize?, tracer, metadata, only \\ :all) do
     global_validations =
       if action.skip_global_validations? do
         []
@@ -1130,12 +1189,21 @@ defmodule Ash.Query do
         Ash.Resource.Info.validations(query.resource, :read)
       end
 
-    query.resource
-    # 4.0 make global preparations happen
-    # after action level preparations
-    |> Ash.Resource.Info.preparations()
-    |> Enum.concat(action.preparations || [])
-    |> Enum.concat(global_validations)
+    entries =
+      query.resource
+      # 4.0 make global preparations happen
+      # after action level preparations
+      |> Ash.Resource.Info.preparations()
+      |> Enum.concat(action.preparations || [])
+      |> Enum.concat(global_validations)
+
+    only = if Ash.Plan.Policy.preparations(entries), do: :preparations, else: only
+
+    entries
+    |> Enum.filter(fn
+      %{validation: _} -> only != :preparations
+      %{preparation: _} -> only != :validations
+    end)
     |> Enum.reduce(query, fn
       %{only_when_valid?: true}, %{valid?: false} = query ->
         query
@@ -2252,7 +2320,7 @@ defmodule Ash.Query do
   end
 
   def load(query, fields, opts) do
-    query = new(query)
+    {query, fields} = Ash.Plan.defer_loads(new(query), fields, opts)
 
     Enum.reduce(fields, query, fn
       %Ash.Query{} = new, query ->

@@ -155,21 +155,19 @@ defmodule Ash.CodeInterface.Runtime do
     Ash.CodeInterface.resolve_read_subject(opts, domain, resource, custom_input_errors)
   end
 
-  def for_read(
-        %{action_name: action_name},
-        {query, query_opts, _opts},
-        {params, _resolved_opts, _arg_params, _filter_params, _custom_input_errors}
-      ) do
-    Ash.Query.for_read(query, action_name, params, query_opts)
+  def for_read(config, {query, query_opts, _opts}, resolved) do
+    Ash.Query.for_read(query, config.action_name, elem(resolved, 0), plan(config, query_opts))
   end
 
-  def for_read(
-        %{action_name: action_name},
-        {query, query_opts, _opts},
-        {params, _resolved_opts, _custom_input_errors}
-      ) do
-    Ash.Query.for_read(query, action_name, params, query_opts)
+  # The plans `Ash.Plans` made for this interface's read. Gets by fields aren't planned.
+  defp plan(%{filter_keys?: false, domain: domain} = config, query_opts) when domain != nil do
+    case domain.__plans__().read(config.resource, config.action_name) do
+      {:ok, read_plans} -> Keyword.put(query_opts, :plan, read_plans)
+      :error -> query_opts
+    end
   end
+
+  defp plan(_config, query_opts), do: query_opts
 
   def apply_get_by_filter(
         %{resource: resource},

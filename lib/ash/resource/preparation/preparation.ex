@@ -160,7 +160,17 @@ defmodule Ash.Resource.Preparation do
   """
   @callback temporal_safe?(opts :: Keyword.t()) :: boolean
 
-  @optional_callbacks temporal_safe?: 1
+  @doc """
+  What the preparation's effect on a query depends on, for `Ash.Plan`:
+
+  - `:inputs`: only the query, the action's arguments, the actor, the tenant and the
+    context it is given, so a planned read can run it once at build time.
+  - `:unknown`, the default: anything else (the clock, application config, a process or a
+    table), so a read that runs it is not compiled.
+  """
+  @callback compile_dependencies(opts :: Keyword.t()) :: :inputs | :unknown
+
+  @optional_callbacks temporal_safe?: 1, compile_dependencies: 1
 
   defmacro __using__(_) do
     quote do
@@ -172,8 +182,9 @@ defmodule Ash.Resource.Preparation do
       def init(opts), do: {:ok, opts}
       def supports(_opts), do: [Ash.Query]
       def temporal_safe?(_opts), do: false
+      def compile_dependencies(_opts), do: :unknown
 
-      defoverridable init: 1, supports: 1, temporal_safe?: 1
+      defoverridable init: 1, supports: 1, temporal_safe?: 1, compile_dependencies: 1
     end
   end
 end

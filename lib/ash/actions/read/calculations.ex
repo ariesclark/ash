@@ -1263,7 +1263,15 @@ defmodule Ash.Actions.Read.Calculations do
     end
   end
 
-  defp try_evaluate(
+  defp try_evaluate(expression, resource, calculation, initial_data, reuse_values?) do
+    if Ash.Plan.Policy.fact_dependent?(calculation, expression) do
+      :error
+    else
+      do_try_evaluate(expression, resource, calculation, initial_data, reuse_values?)
+    end
+  end
+
+  defp do_try_evaluate(
          expression,
          resource,
          calculation,
@@ -1324,7 +1332,7 @@ defmodule Ash.Actions.Read.Calculations do
     end
   end
 
-  defp try_evaluate(expression, resource, calculation, _, _) do
+  defp do_try_evaluate(expression, resource, calculation, _, _) do
     expression = Ash.Expr.fill_template(expression, context: calculation.context.source_context)
 
     case Ash.Expr.eval(expression,

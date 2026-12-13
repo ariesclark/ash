@@ -7,6 +7,9 @@ defmodule Ash.Policy.Check.ActorAttributeEquals do
   use Ash.Policy.SimpleCheck
 
   @impl true
+  def compile_dependencies(_opts), do: :request
+
+  @impl true
   def describe(opts) do
     "actor.#{opts[:attribute]} == #{inspect(opts[:value])}"
   end

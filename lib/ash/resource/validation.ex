@@ -134,11 +134,19 @@ defmodule Ash.Resource.Validation do
   """
   @callback temporal_safe?(opts :: Keyword.t()) :: boolean
 
+  @doc """
+  What the validation's result on a query depends on, for `Ash.Plan`: `:inputs` if
+  only the query and the action's inputs, `:unknown` (the default) otherwise, which keeps a read
+  that runs it from being compiled. See `c:Ash.Resource.Preparation.compile_dependencies/1`.
+  """
+  @callback compile_dependencies(opts :: Keyword.t()) :: :inputs | :unknown
+
   @optional_callbacks describe: 1,
                       validate: 3,
                       atomic: 3,
                       batch_validate: 3,
-                      temporal_safe?: 1
+                      temporal_safe?: 1,
+                      compile_dependencies: 1
 
   @validation_type {:spark_function_behaviour, Ash.Resource.Validation,
                     Ash.Resource.Validation.Builtins, {Ash.Resource.Validation.Function, 2}}
@@ -222,6 +230,9 @@ defmodule Ash.Resource.Validation do
       @impl true
       def temporal_safe?(_opts), do: false
 
+      @impl true
+      def compile_dependencies(_opts), do: :unknown
+
       defp with_description(keyword, opts) do
         if Kernel.function_exported?(__MODULE__, :describe, 1) do
           keyword ++ Ash.Resource.Validation.describe(__MODULE__, opts)
@@ -230,7 +241,11 @@ defmodule Ash.Resource.Validation do
         end
       end
 
-      defoverridable init: 1, supports: 1, batch_callbacks?: 3, temporal_safe?: 1
+      defoverridable init: 1,
+                     supports: 1,
+                     batch_callbacks?: 3,
+                     temporal_safe?: 1,
+                     compile_dependencies: 1
     end
   end
 

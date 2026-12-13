@@ -34,26 +34,11 @@ defmodule Ash.Actions.Read.Relationships do
 
   defp attach_related_records(relationships_queries_and_related_records, records) do
     Enum.reduce_while(relationships_queries_and_related_records, {:ok, records}, fn
-      {relationship, related_query, {:ok, related_records}}, {:ok, records} ->
-        {:cont,
-         {:ok, do_attach_related_records(records, relationship, related_records, related_query)}}
-
-      {relationship, _related_query, {:error, %Ash.Error.Forbidden{} = error}}, {:ok, records} ->
-        if relationship.allow_forbidden_field? do
-          {:cont,
-           {:ok,
-            Enum.map(records, fn record ->
-              Map.put(record, relationship.name, %Ash.ForbiddenField{
-                type: :relationship,
-                field: relationship.name
-              })
-            end)}}
-        else
-          {:halt, {:error, Ash.Error.set_path(error, relationship.name)}}
+      {relationship, related_query, result}, {:ok, records} ->
+        case attach(records, relationship, related_query, result) do
+          {:ok, records} -> {:cont, {:ok, records}}
+          {:error, error} -> {:halt, {:error, error}}
         end
-
-      {relationship, _related_query, {:error, error}}, _ ->
-        {:halt, {:error, Ash.Error.set_path(error, relationship.name)}}
 
       {:__exception__, error, stacktrace}, _ ->
         {:halt, {:error, Ash.Error.to_ash_error(error, stacktrace)}}
@@ -1112,10 +1097,6 @@ defmodule Ash.Actions.Read.Relationships do
   defp do_fetch_related_records(query, records, relationship, related_query, last?) do
     destination_attributes = Enum.map(records, &Map.get(&1, relationship.source_attribute))
 
-    parent_stack = [
-      query.resource | Ash.Actions.Read.parent_stack_from_context(query.context)
-    ]
-
     Ash.Actions.Read.AsyncLimiter.async_or_inline(
       related_query,
       Ash.Context.to_opts(related_query.context),
@@ -1123,13 +1104,7 @@ defmodule Ash.Actions.Read.Relationships do
       fn ->
         result =
           related_query
-          |> select_destination_attribute(relationship)
-          |> Ash.Query.filter(^ref(relationship.destination_attribute) in ^destination_attributes)
-          |> Ash.Query.unset([:limit, :offset, :distinct, :distinct_sort, :page])
-          |> Ash.Query.set_context(%{
-            accessing_from: %{source: relationship.source, name: relationship.name},
-            parent_stack: parent_stack
-          })
+          |> query_for_source_values(relationship, query, destination_attributes)
           |> Ash.Actions.Read.unpaginated_read(nil,
             authorize_with: relationship.authorize_read_with
           )
@@ -1138,6 +1113,46 @@ defmodule Ash.Actions.Read.Relationships do
       end
     )
   end
+
+  @doc false
+  # The query that reads a relationship's records for the given values of its source attribute.
+  def query_for_source_values(related_query, relationship, query, source_values) do
+    parent_stack = [
+      query.resource | Ash.Actions.Read.parent_stack_from_context(query.context)
+    ]
+
+    related_query
+    |> select_destination_attribute(relationship)
+    |> Ash.Query.filter(^ref(relationship.destination_attribute) in ^source_values)
+    |> Ash.Query.unset([:limit, :offset, :distinct, :distinct_sort, :page])
+    |> Ash.Query.set_context(%{
+      accessing_from: %{source: relationship.source, name: relationship.name},
+      parent_stack: parent_stack
+    })
+  end
+
+  @doc false
+  # Puts the result of reading `relationship` on the records it was read for, for every load,
+  # planned or not: a forbidden read is a `%Ash.ForbiddenField{}` where the relationship allows it.
+  def attach(records, relationship, related_query, {:ok, related_records}),
+    do: {:ok, do_attach_related_records(records, relationship, related_records, related_query)}
+
+  def attach(records, relationship, _related_query, {:error, %Ash.Error.Forbidden{} = error}) do
+    if relationship.allow_forbidden_field? do
+      {:ok,
+       Enum.map(records, fn record ->
+         Map.put(record, relationship.name, %Ash.ForbiddenField{
+           type: :relationship,
+           field: relationship.name
+         })
+       end)}
+    else
+      {:error, Ash.Error.set_path(error, relationship.name)}
+    end
+  end
+
+  def attach(_records, relationship, _related_query, {:error, error}),
+    do: {:error, Ash.Error.set_path(error, relationship.name)}
 
   defp relationship_read_action_name(relationship) do
     relationship.read_action ||

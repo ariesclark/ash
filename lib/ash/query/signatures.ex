@@ -105,6 +105,47 @@ defmodule Ash.Query.Signatures do
   def resolve_types(types), do: types
 
   @doc false
+  # The signatures that a type's operator overloads for one operator add, each as
+  # `{match_types, cast_as_types, returns, declarer, declarer_positions}`.
+  def overloads(_declarer, overloads) when overloads in [nil, %{}], do: []
+
+  def overloads(declarer, overloads) do
+    for {match_types, value} <- overloads, match_types != :any do
+      match_types = resolve_types(match_types)
+
+      case value do
+        {cast_as_types, returns} when is_list(cast_as_types) ->
+          {match_types, resolve_types(cast_as_types), resolve_return(returns), declarer,
+           declarer_positions(match_types, declarer)}
+
+        returns ->
+          {match_types, nil, resolve_return(returns), declarer,
+           declarer_positions(match_types, declarer)}
+      end
+    end
+  end
+
+  # The positions at which an overload's signature names the type that declares it,
+  # with the constraints it names there. See `Ash.Expr`'s `overload_grounded?/3`.
+  defp declarer_positions(_match_types, nil), do: nil
+
+  defp declarer_positions(match_types, declarer) when is_list(match_types) do
+    declarer = Ash.Type.get_type(declarer)
+
+    positions =
+      match_types
+      |> Enum.with_index()
+      |> Enum.flat_map(fn
+        {{^declarer, constraints}, index} -> [{index, constraints}]
+        _ -> []
+      end)
+
+    {declarer, positions}
+  end
+
+  defp declarer_positions(_match_types, declarer), do: {declarer, []}
+
+  @doc false
   def resolve_return({:referenced_type, _via} = referenced), do: referenced
   def resolve_return(type), do: resolve_type(type)
 

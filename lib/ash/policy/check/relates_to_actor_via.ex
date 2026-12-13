@@ -44,6 +44,17 @@ defmodule Ash.Policy.Check.RelatesToActorVia do
     end
   end
 
+  # With no `field`, the filter compares the related records' primary key with the actor's,
+  # whatever the actor is: a template. Otherwise its path depends on the actor's own resource.
+  @impl true
+  def compile_dependencies(opts) do
+    if is_nil(opts[:field]) and opts[:resource] do
+      {:filter, filter(nil, %{resource: opts[:resource]}, opts)}
+    else
+      :unknown
+    end
+  end
+
   defp resolve_actor_path(actor, nil, pkey_field) do
     validate_actor_field_loaded!(actor, [pkey_field])
     pkey_field

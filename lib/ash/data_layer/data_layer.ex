@@ -181,6 +181,24 @@ defmodule Ash.DataLayer do
   @callback transform_query(Ash.Query.t()) :: Ash.Query.t()
   @callback run_query(data_layer_query(), Ash.Resource.t()) ::
               {:ok, list(Ash.Resource.Record.t())} | {:error, term} | {:error, :no_rollback, term}
+  @doc """
+  Compiles a data layer query into a form that can run again with new parameters, for
+  `Ash.Plan`.
+
+  Returns the compiled query, its shape and its parameters. Two queries that differ only in
+  their parameters must have equal shapes, and parameters must be listed in the same order, so
+  that Ash can tell which inputs each one comes from. It is called at build time, and must not
+  need a connection.
+  """
+  @callback compile_query(data_layer_query(), Ash.Resource.t()) ::
+              {:ok, compiled :: term(), shape :: term(), params :: list()} | {:error, term}
+
+  @doc """
+  Runs a query `c:compile_query/2` compiled, with `params` in place of its parameters.
+  """
+  @callback run_compiled_query(compiled :: term(), params :: list(), Ash.Resource.t()) ::
+              {:ok, list(Ash.Resource.Record.t())} | {:error, term}
+
   @callback lock(data_layer_query(), lock_type(), resource :: Ash.Resource.t()) ::
               {:ok, data_layer_query()} | {:error, term}
   @callback run_aggregate_query(
@@ -379,6 +397,8 @@ defmodule Ash.DataLayer do
   @optional_callbacks source: 1,
                       combination_acc: 1,
                       run_query: 2,
+                      compile_query: 2,
+                      run_compiled_query: 3,
                       bulk_create: 3,
                       update_query: 4,
                       destroy_query: 4,
@@ -1602,6 +1622,22 @@ defmodule Ash.DataLayer do
           {:ok, list(Ash.Resource.Record.t())} | {:error, term} | {:error, :no_rollback, term}
   def run_query(query, central_resource) do
     run_query(Ash.DataLayer.data_layer(central_resource), query, central_resource)
+  end
+
+  @doc false
+  def compile_query(query, resource) do
+    data_layer = Ash.DataLayer.data_layer(resource)
+
+    if function_exported?(data_layer, :compile_query, 2) do
+      data_layer.compile_query(query, resource)
+    else
+      {:error, {:data_layer_cannot_compile, data_layer}}
+    end
+  end
+
+  @doc false
+  def run_compiled_query(compiled, params, resource) do
+    Ash.DataLayer.data_layer(resource).run_compiled_query(compiled, params, resource)
   end
 
   @doc false

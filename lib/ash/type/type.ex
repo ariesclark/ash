@@ -1070,7 +1070,7 @@ defmodule Ash.Type do
   def ash_type?({:array, value}), do: ash_type?(value)
 
   def ash_type?(module) when is_atom(module) do
-    ash_type_module?(module)
+    elixir_module?(module) and ash_type_module?(module)
   end
 
   def ash_type?(_), do: false
@@ -2544,6 +2544,10 @@ defmodule Ash.Type do
     end
   end
 
+  # Types are Elixir modules. Asking anything else, as `nil` or an Ecto primitive like
+  # `:integer`, would make the compiler wait to rule the module out.
+  defp elixir_module?(module), do: match?("Elixir." <> _, Atom.to_string(module))
+
   defp ash_type_module?(module) do
     module.ash_type?()
   rescue
@@ -2901,8 +2905,46 @@ defmodule Ash.Type do
   end
 
   # Credit to @immutable from elixir discord for the idea
+  @doc false
+  def overload_signatures_module(type),
+    do: Module.concat([Ash.Generated, type, OverloadSignatures])
+
+  @doc false
+  # Derives the signatures a type's operator overloads add once, when it is compiled, into a
+  # module of its own, so typing an expression only reads them.
+  def __define_overload_signatures__(env, _bytecode) do
+    type = env.module
+
+    clauses =
+      for {operator, overloads} <- type.operator_overloads() do
+        quote do
+          def for(unquote(operator)),
+            do: unquote(Macro.escape(Ash.Query.Signatures.overloads(type, overloads)))
+        end
+      end
+
+    Module.create(
+      overload_signatures_module(type),
+      quote do
+        @moduledoc false
+        unquote_splicing(clauses)
+        def for(_operator), do: []
+      end,
+      Macro.Env.location(env)
+    )
+  end
+
   defmacro __before_compile__(_env) do
     quote generated: true do
+      if Module.defines?(__MODULE__, {:operator_overloads, 0}, :def) do
+        @ash_overload_signatures Ash.Type.overload_signatures_module(__MODULE__)
+        @compile {:no_warn_undefined, @ash_overload_signatures}
+        @after_compile {Ash.Type, :__define_overload_signatures__}
+
+        @doc false
+        def __overload_signatures__(operator), do: @ash_overload_signatures.for(operator)
+      end
+
       if Module.defines?(__MODULE__, {:equal?, 2}, :def) ||
            Module.defines?(__MODULE__, {:equal?, 3}, :def) do
         if !Module.defines?(__MODULE__, {:simple_equality, 0}, :def) do

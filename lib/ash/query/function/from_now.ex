@@ -20,13 +20,13 @@ defmodule Ash.Query.Function.FromNow do
   def returns, do: [:utc_datetime]
 
   def evaluate(%{arguments: [factor, interval]}) do
-    now = DateTime.utc_now()
+    now = Ash.Plan.utc_now()
     shifted = Ash.Query.Function.Ago.datetime_add(now, factor, interval)
     {:known, shifted}
   end
 
   def evaluate(%{arguments: [duration]}) when is_struct(duration, Duration) do
-    now = DateTime.utc_now()
+    now = Ash.Plan.utc_now()
     shifted = Ash.Query.Function.Ago.datetime_add(now, duration)
     {:known, shifted}
   end

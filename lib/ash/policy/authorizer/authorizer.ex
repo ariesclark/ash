@@ -1727,7 +1727,7 @@ defmodule Ash.Policy.Authorizer do
       relevant =
         scenario
         |> Enum.filter(fn {{check_module, check_opts}, _} ->
-          Ash.Policy.Check.type(check_module) == :filter &&
+          Ash.Plan.Policy.filter_check?(check_module, check_opts) &&
             check_opts[:access_type] in [:filter, :runtime]
         end)
         |> Enum.reject(fn {{check_module, check_opts}, result} ->
@@ -1770,6 +1770,13 @@ defmodule Ash.Policy.Authorizer do
 
   @doc false
   def resolve_auto_filter(check_module, check_opts, authorizer, direction) do
+    case Ash.Plan.Policy.fact_filter(check_module, check_opts, authorizer, direction) do
+      nil -> do_resolve_auto_filter(check_module, check_opts, authorizer, direction)
+      filter -> filter
+    end
+  end
+
+  defp do_resolve_auto_filter(check_module, check_opts, authorizer, direction) do
     fetch =
       case direction do
         :positive ->
@@ -1848,13 +1855,27 @@ defmodule Ash.Policy.Authorizer do
     {:continue, %{authorizer | check_scenarios: authorizer.scenarios}}
   end
 
+  defp global_auto_filter(check_module, check_opts, authorizer, true),
+    do: Ash.Policy.Check.auto_filter(check_module, authorizer.actor, authorizer, check_opts)
+
+  defp global_auto_filter(check_module, check_opts, authorizer, false) do
+    if :erlang.function_exported(check_module, :auto_filter_not, 3) do
+      Ash.Policy.Check.auto_filter_not(check_module, authorizer.actor, authorizer, check_opts)
+    else
+      case Ash.Policy.Check.auto_filter(check_module, authorizer.actor, authorizer, check_opts) do
+        :unknown -> :unknown
+        inner -> [not: nil_to_false(inner)]
+      end
+    end
+  end
+
   defp global_filters(authorizer, scenarios \\ nil, filter \\ []) do
     scenarios = scenarios || authorizer.scenarios
 
     global_check_value =
       Enum.find_value(scenarios, fn scenario ->
-        Enum.find(scenario, fn {{check_module, _opts} = check, value} ->
-          Ash.Policy.Check.type(check_module) == :filter &&
+        Enum.find(scenario, fn {{check_module, check_opts} = check, value} ->
+          Ash.Plan.Policy.filter_check?(check_module, check_opts) &&
             Enum.all?(scenarios, &(Map.fetch(&1, check) == {:ok, value}))
         end)
       end)
@@ -1870,28 +1891,19 @@ defmodule Ash.Policy.Authorizer do
         end
 
       {{check_module, check_opts}, required_status} ->
+        fact_filter =
+          Ash.Plan.Policy.fact_filter(
+            check_module,
+            check_opts,
+            authorizer,
+            if(required_status, do: :positive, else: :negative)
+          )
+
         additional_filter =
-          if required_status do
-            Ash.Policy.Check.auto_filter(check_module, authorizer.actor, authorizer, check_opts)
+          if fact_filter do
+            fact_filter
           else
-            if :erlang.function_exported(check_module, :auto_filter_not, 3) do
-              Ash.Policy.Check.auto_filter_not(
-                check_module,
-                authorizer.actor,
-                authorizer,
-                check_opts
-              )
-            else
-              case Ash.Policy.Check.auto_filter(
-                     check_module,
-                     authorizer.actor,
-                     authorizer,
-                     check_opts
-                   ) do
-                :unknown -> :unknown
-                inner -> [not: nil_to_false(inner)]
-              end
-            end
+            global_auto_filter(check_module, check_opts, authorizer, required_status)
           end
 
         case additional_filter do

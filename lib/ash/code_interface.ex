@@ -845,6 +845,21 @@ defmodule Ash.CodeInterface do
 
       action_body = fn bang? ->
         if action.type == :read do
+          act =
+            quote location: :keep, generated: true do
+              unquote(read_query_steps.(quote(do: resolved), quote(do: resolved)))
+              query = Ash.CodeInterface.Runtime.add_query_errors(query, resolved)
+
+              Ash.CodeInterface.Runtime.return(
+                Ash.CodeInterface.Runtime.act_read(
+                  unquote(config),
+                  query,
+                  subject,
+                  unquote(bang?)
+                )
+              )
+            end
+
           quote location: :keep, generated: true do
             resolved =
               Ash.CodeInterface.Runtime.prepare_action(
@@ -854,12 +869,7 @@ defmodule Ash.CodeInterface do
                 unquote(bang?)
               )
 
-            unquote(read_query_steps.(quote(do: resolved), quote(do: resolved)))
-            query = Ash.CodeInterface.Runtime.add_query_errors(query, resolved)
-
-            Ash.CodeInterface.Runtime.return(
-              Ash.CodeInterface.Runtime.act_read(unquote(config), query, subject, unquote(bang?))
-            )
+            unquote(act)
           end
         else
           quote location: :keep, generated: true do

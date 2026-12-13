@@ -7,6 +7,9 @@ defmodule Ash.Policy.Check.Resource do
   use Ash.Policy.SimpleCheck
 
   @impl true
+  def compile_dependencies(_opts), do: :constant
+
+  @impl true
   def describe(options) do
     {operator, resource} =
       case options[:resource] do

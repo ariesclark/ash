@@ -7,6 +7,9 @@ defmodule Ash.Policy.Check.Static do
   use Ash.Policy.SimpleCheck
 
   @impl true
+  def compile_dependencies(_opts), do: :constant
+
+  @impl true
   def describe(options) do
     "always #{inspect(options[:result])}"
   end

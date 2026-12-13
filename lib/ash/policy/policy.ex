@@ -695,7 +695,7 @@ defmodule Ash.Policy.Policy do
              )}
           )
         else
-          case Ash.Policy.Check.strict_check(check_module, authorizer.actor, authorizer, opts) do
+          case Ash.Plan.Policy.strict_check(check_module, authorizer, opts) do
             {:ok, value} when is_boolean(value) or value == :unknown ->
               authorizer = %{
                 authorizer

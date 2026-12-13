@@ -28,6 +28,9 @@ defmodule Ash.Query.Function.Type do
   # coercing the already cast and constrained value again.
   def evaluate(%{arguments: [val, _, _], extra: %{casted?: true}}), do: {:known, val}
 
+  # A fact of a planned read is a parameter, bound per request: never folded while it builds.
+  def evaluate(%{extra: %{compiled_fact: _}}), do: :unknown
+
   def evaluate(%{arguments: [val, type, constraints]}) do
     case Ash.Type.coerce(type, val, constraints) do
       {:ok, value} ->

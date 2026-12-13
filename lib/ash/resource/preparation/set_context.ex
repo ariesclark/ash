@@ -11,6 +11,14 @@ defmodule Ash.Resource.Preparation.SetContext do
   def temporal_safe?(_opts), do: true
 
   @impl true
+  def compile_dependencies(opts) do
+    case opts[:context] do
+      {m, f, a} when is_atom(m) and is_atom(f) and is_list(a) -> :unknown
+      _ -> Ash.Plan.static_options(opts)
+    end
+  end
+
+  @impl true
   def supports(_opts), do: [Ash.Query, Ash.ActionInput]
 
   @impl true

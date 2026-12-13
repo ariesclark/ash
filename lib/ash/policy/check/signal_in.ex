@@ -23,4 +23,7 @@ defmodule Ash.Policy.Check.SignalIn do
   end
 
   def match?(_, _, _), do: false
+
+  @impl true
+  def compile_dependencies(_options), do: :request
 end

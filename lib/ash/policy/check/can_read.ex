@@ -12,6 +12,8 @@ defmodule Ash.Policy.Check.CanRead do
   """
   use Ash.Policy.FilterCheck
 
+  @stack_key {__MODULE__, :stack}
+
   @impl true
   def describe(opts) do
     path = Enum.join(opts[:relationship_path], ".")
@@ -22,6 +24,14 @@ defmodule Ash.Policy.Check.CanRead do
       "actor can read record.#{path}"
     end
   end
+
+  @impl true
+  def compile_dependencies(_opts), do: :composed
+
+  @doc false
+  # The related read whose policies are being turned into a filter, while one is:
+  # `{destination, action_name}`, otherwise nil.
+  def authorizing, do: List.first(Process.get(@stack_key, []))
 
   @impl true
   def filter(actor, authorizer, opts) do
@@ -166,8 +176,6 @@ defmodule Ash.Policy.Check.CanRead do
 
   defp subject_tenant(%{subject: %{tenant: tenant}}), do: tenant
   defp subject_tenant(_), do: nil
-
-  @stack_key {__MODULE__, :stack}
 
   defp with_cycle_detection(key, resource, path, fun) do
     stack = Process.get(@stack_key, [])

@@ -12,7 +12,7 @@ defmodule Ash.Query.Function.Now do
 
   def returns, do: [:utc_datetime_usec]
 
-  def evaluate(_), do: {:known, DateTime.utc_now()}
+  def evaluate(_), do: {:known, Ash.Plan.utc_now()}
 
   def can_return_nil?(_), do: false
 end

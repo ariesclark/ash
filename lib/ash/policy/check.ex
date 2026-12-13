@@ -91,6 +91,23 @@ defmodule Ash.Policy.Check do
   @callback requires_original_data?(authorizer(), options()) :: boolean()
 
   @doc """
+  What the check's result depends on, for `Ash.Plan`:
+
+  - `:constant`: nothing that differs between two reads of the same action, so it is evaluated
+    once at build time.
+  - `:request`: what is known before any data is read: the actor, the action, the tenant and
+    the query's context. The planned read evaluates it on every read and passes the result to
+    the data layer as a parameter.
+  - `{:filter, template}`: the check is the filter `template`, in which the actor's values only
+    reach the data layer as parameters.
+  - `:composed`: the check is built from other checks, such as another resource's policies,
+    which declare their own dependencies.
+  - `:unknown`, when not implemented: the read is not compiled.
+  """
+  @callback compile_dependencies(options()) ::
+              :constant | :request | {:filter, Ash.Expr.t()} | :composed | :unknown
+
+  @doc """
   The type of the check
 
   `:manual` checks must be written by hand as standard check modules
@@ -139,7 +156,8 @@ defmodule Ash.Policy.Check do
                       expand_description: 3,
                       simplify: 2,
                       implies?: 3,
-                      conflicts?: 3
+                      conflicts?: 3,
+                      compile_dependencies: 1
 
   @doc false
   @spec strict_check(module(), actor(), authorizer(), options()) ::
@@ -256,6 +274,24 @@ defmodule Ash.Policy.Check do
       )
     else
       :none
+    end
+  end
+
+  @doc false
+  # A check from a library that doesn't declare its dependencies yet can be declared for it in
+  # config: `config :ash, :check_compile_dependencies, %{SomeCheck => :request}`.
+  def compile_dependencies(module, opts) do
+    Code.ensure_loaded(module)
+
+    cond do
+      function_exported?(module, :compile_dependencies, 1) ->
+        module.compile_dependencies(opts)
+
+      declared = Application.get_env(:ash, :check_compile_dependencies, %{})[module] ->
+        declared
+
+      true ->
+        :unknown
     end
   end
 

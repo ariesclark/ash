@@ -7,6 +7,9 @@ defmodule Ash.Policy.Check.ActorPresent do
   use Ash.Policy.SimpleCheck
 
   @impl true
+  def compile_dependencies(_opts), do: :request
+
+  @impl true
   def describe(_) do
     "actor is present"
   end

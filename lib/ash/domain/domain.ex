@@ -133,6 +133,14 @@ defmodule Ash.Domain do
         @default_short_name
       end
 
+      @plans Ash.Plan.module(__MODULE__)
+      @after_compile Ash.Plans
+      @compile {:no_warn_undefined, @plans}
+
+      @doc false
+      # The module `Ash.Plans` writes this domain's plans to, once the domain has compiled.
+      def __plans__, do: @plans
+
       for reference <- Ash.Domain.Info.resource_references(__MODULE__) do
         {host_definitions, by_namespace} =
           Ash.CodeInterface.split_definitions_by_namespace(

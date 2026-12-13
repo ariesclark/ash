@@ -7,6 +7,9 @@ defmodule Ash.Resource.Validation.Confirm do
   use Ash.Resource.Validation
 
   @impl true
+  def compile_dependencies(opts), do: Ash.Plan.static_options(opts)
+
+  @impl true
   def temporal_safe?(_opts), do: true
 
   import Ash.Gettext

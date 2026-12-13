@@ -6,6 +6,9 @@ defmodule Ash.Policy.Check.ActorAbsent do
   @moduledoc "This check is true when the actor is `nil`, and false when the actor is specified."
   use Ash.Policy.SimpleCheck
 
+  @impl true
+  def compile_dependencies(_opts), do: :request
+
   import Crux.Expression, only: [b: 1]
 
   @impl true

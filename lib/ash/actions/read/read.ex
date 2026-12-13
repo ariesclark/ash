@@ -274,7 +274,26 @@ defmodule Ash.Actions.Read do
     )
   end
 
+  @verify_plans? Application.compile_env(:ash, :verify_plans?, false)
+
   defp do_run(query, action, opts) do
+    case Ash.Plan.planned(query, opts) do
+      {:ok, planned} ->
+        result = Ash.Plan.run_planned(planned)
+
+        if @verify_plans? and Process.get(:ash_verify_plans?, true) do
+          expected = do_run_unplanned(Ash.Plan.unplanned(query), action, opts)
+          Ash.Plan.verify!(result, expected, query)
+        end
+
+        result
+
+      {:unplanned, query} ->
+        do_run_unplanned(query, action, opts)
+    end
+  end
+
+  defp do_run_unplanned(query, action, opts) do
     case plan(query, action, opts) do
       {:ok, plan} -> run_plan(plan)
       {:error, error} -> {:error, error}
@@ -538,6 +557,17 @@ defmodule Ash.Actions.Read do
               opts
             )
           else
+            opts =
+              if opts[:ash_plan_capture] do
+                Keyword.put(opts, :ash_plan_capture, %{
+                  run_query: query,
+                  initial_query: initial_query,
+                  missing_pkeys?: missing_pkeys?
+                })
+              else
+                Keyword.put(opts, :ash_run_query, query)
+              end
+
             do_read(
               query,
               authorized,
@@ -548,83 +578,92 @@ defmodule Ash.Actions.Read do
             )
           end
 
-        {data_result, query_ran} =
-          case data_result do
-            {:ok, _result, _count, _calculations_at_runtime, _calculations_in_query, query} =
-                data_result ->
-              {data_result, query}
-
-            {{:error, _} = data_result, query} ->
-              {data_result, query}
-
-            data_result ->
-              {data_result, query}
-          end
-
-        query = Ash.Query.set_context(query, %{shared: query_ran.context[:shared]})
-
-        with {:ok, data, count, calculations_at_runtime, calculations_in_query, new_query} <-
-               data_result,
-             data = add_read_metadata(data, new_query),
-             {:ok, data} <-
-               load_through_attributes(
-                 data,
-                 %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
-                 query.domain,
-                 opts[:actor],
-                 opts[:tracer],
-                 opts[:authorize?]
-               ),
-             {:ok, data} <-
-               load_relationships(data, query, opts),
-             {:ok, data} <-
-               Ash.Actions.Read.Calculations.run(
-                 data,
-                 query,
-                 calculations_at_runtime,
-                 calculations_in_query
-               ),
-             {:ok, data} <-
-               load_through_attributes(
-                 data,
-                 %{
-                   query
-                   | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
-                     load_through: Map.drop(query.load_through || %{}, [:attribute, :aggregate])
-                 },
-                 query.domain,
-                 opts[:actor],
-                 opts[:tracer],
-                 opts[:authorize?],
-                 false
-               ) do
-          data
-          |> Helpers.restrict_field_access(query)
-          |> add_read_metadata(new_query)
-          |> attach_fields(opts[:initial_data], initial_query, query, missing_pkeys?)
-          |> cleanup_field_auth(query)
-          |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
-          |> add_page(
-            query.action,
-            count,
-            query.sort,
-            query,
-            new_query,
-            opts
-          )
-          |> add_query(query, opts)
-        else
-          {:error, %Ash.Query{errors: errors} = query} ->
-            {:error, Ash.Error.to_error_class(errors, query: query)}
-
-          {:error, error} ->
-            {:error, Ash.Error.to_error_class(error, query: query)}
-        end
+        finish_run(data_result, query, initial_query, missing_pkeys?, opts)
       after
         if stop? do
           Agent.stop(query.context[:private][:async_limiter])
         end
       end
+    end
+  end
+
+  @doc false
+  # What a read does with its data layer query's results: loads, calculations, field policies,
+  # metadata and pagination. `Ash.Plan` calls it with results it fetched itself.
+  def finish_run({:finished, result}, _query, _initial_query, _missing_pkeys?, _opts), do: result
+
+  def finish_run(data_result, query, initial_query, missing_pkeys?, opts) do
+    {data_result, query_ran} =
+      case data_result do
+        {:ok, _result, _count, _calculations_at_runtime, _calculations_in_query, query} =
+            data_result ->
+          {data_result, query}
+
+        {{:error, _} = data_result, query} ->
+          {data_result, query}
+
+        data_result ->
+          {data_result, query}
+      end
+
+    query = Ash.Query.set_context(query, %{shared: query_ran.context[:shared]})
+
+    with {:ok, data, count, calculations_at_runtime, calculations_in_query, new_query} <-
+           data_result,
+         data = add_read_metadata(data, new_query),
+         {:ok, data} <-
+           load_through_attributes(
+             data,
+             %{query_ran | calculations: Map.new(calculations_in_query, &{&1.name, &1})},
+             query.domain,
+             opts[:actor],
+             opts[:tracer],
+             opts[:authorize?]
+           ),
+         {:ok, data} <-
+           load_relationships(data, query, opts),
+         {:ok, data} <-
+           Ash.Actions.Read.Calculations.run(
+             data,
+             query,
+             calculations_at_runtime,
+             calculations_in_query
+           ),
+         {:ok, data} <-
+           load_through_attributes(
+             data,
+             %{
+               query
+               | calculations: Map.new(calculations_at_runtime, &{&1.name, &1}),
+                 load_through: Map.drop(query.load_through || %{}, [:attribute, :aggregate])
+             },
+             query.domain,
+             opts[:actor],
+             opts[:tracer],
+             opts[:authorize?],
+             false
+           ) do
+      data
+      |> Helpers.restrict_field_access(query)
+      |> add_read_metadata(new_query)
+      |> attach_fields(opts[:initial_data], initial_query, query, missing_pkeys?)
+      |> cleanup_field_auth(query)
+      |> Ash.Actions.Read.Calculations.remove_dependencies(query, initial_query)
+      |> add_page(
+        query.action,
+        count,
+        query.sort,
+        query,
+        new_query,
+        opts
+      )
+      |> add_query(query, opts)
+    else
+      {:error, %Ash.Query{errors: errors} = query} ->
+        {:error, Ash.Error.to_error_class(errors, query: query)}
+
+      {:error, error} ->
+        {:error, Ash.Error.to_error_class(error, query: query)}
     end
   end
 
@@ -804,33 +843,35 @@ defmodule Ash.Actions.Read do
                          calculations_at_runtime,
                          data_layer_calculations,
                          opts
-                       ),
-                   {{:ok, results}, query} <-
-                     run_query(
-                       set_phase(query, :executing),
-                       data_layer_query,
-                       %{
-                         actor: opts[:actor],
-                         tenant: query.tenant,
-                         authorize?: opts[:authorize?],
-                         domain: query.domain
-                       },
-                       !Keyword.has_key?(opts, :initial_data)
-                     )
-                     |> Helpers.rollback_if_in_transaction(
-                       query.resource,
-                       query
-                     ),
-                   :ok <- validate_get(results, query.action, query),
-                   {query, results} <- drop_pagination_extra(query, results, opts),
-                   results <- add_keysets(query, results, query.sort),
-                   {:ok, results} <- run_authorize_results(query, results),
-                   {:ok, results, after_notifications} <- run_after_action(query, results),
-                   {:ok, count} <- maybe_await(count, query.timeout) do
-                notify_callback.(query, before_notifications ++ after_notifications)
+                       ) do
+                captured = %{
+                  query: query,
+                  data_layer_query: data_layer_query,
+                  calculations_at_runtime: calculations_at_runtime,
+                  calculations_in_query: calculations_in_query,
+                  before_notifications: before_notifications,
+                  count: count
+                }
 
-                with {:ok, results} <- run_after_transaction_hooks({:ok, results}, query) do
-                  {:ok, results, count, calculations_at_runtime, calculations_in_query, query}
+                Ash.Plan.Capture.capture(opts, captured)
+
+                case finish_plan(
+                       Map.merge(captured, %{opts: opts, run_query: opts[:ash_run_query]})
+                     ) do
+                  {:fused, plan} ->
+                    run_fused(data_layer_query, plan, query, notify_callback, opts)
+
+                  :general ->
+                    run_query_and_finish(
+                      data_layer_query,
+                      query,
+                      calculations_at_runtime,
+                      calculations_in_query,
+                      before_notifications,
+                      count,
+                      notify_callback,
+                      opts
+                    )
                 end
               else
                 other ->
@@ -1008,6 +1049,314 @@ defmodule Ash.Actions.Read do
        do: Ash.Query.set_context(query, %{private: %{async_limiter: limiter}})
 
   defp with_async_limiter(query, _query), do: query
+
+  @doc false
+  # A captured read as `actor` would have built it, where its data layer query doesn't depend on
+  # the actor: the actor in its options, its queries' context and its calculations' context.
+  def rebind_captured_actor(captured, actor) do
+    set_actor = &Ash.Query.set_context(&1, %{private: %{actor: actor}})
+
+    rebind_calculation = fn calculation ->
+      %{calculation | context: %{calculation.context | actor: actor}}
+    end
+
+    %{
+      captured
+      | opts: Keyword.put(captured.opts, :actor, actor),
+        query: set_actor.(captured.query),
+        run_query: set_actor.(captured.run_query),
+        initial_query: set_actor.(captured.initial_query),
+        calculations_at_runtime: Enum.map(captured.calculations_at_runtime, rebind_calculation),
+        calculations_in_query: Enum.map(captured.calculations_in_query, rebind_calculation)
+    }
+  end
+
+  @doc false
+  # How a captured read finishes, decided once when it compiles. A read whose rows come back from
+  # the data layer complete (calculations and aggregates computed there, no relationship loads,
+  # hooks, `authorize_results`, pagination, `get?`, transactions, tenant or temporal metadata,
+  # runtime types or loadable attributes) only needs its fields selected, keysets added and
+  # field policies applied: `{:fused, plan}`, for `finish_fused/2`, holding only the steps that
+  # do something for this read. Any other read is `:general`, for `finish_captured/2`.
+  #
+  # Field policies arrive as `{:__ash_fields_are_visible__, fields}` calculations: one the data
+  # layer computes per row, or a `Literal` the policy decided for every row. A literal `true`
+  # changes nothing, so it is dropped here; anything else is put on each row as
+  # `Calculations.run/4` would, for `Helpers.restrict_field_access/2` to apply.
+  def finish_plan(captured) do
+    query = captured.query
+    run_query = captured.run_query
+    opts = captured.opts
+
+    {literals, runtime} =
+      Enum.split_with(
+        captured.calculations_at_runtime,
+        &(&1.module == Ash.Resource.Calculation.Literal)
+      )
+
+    literals = Enum.map(literals, &{&1.name, &1.load, &1.opts[:value]})
+
+    fused? =
+      query.load in [[], nil] and run_query.load in [[], nil] and
+        nothing_to_load_through?(query.load_through) and
+        nothing_to_load_through?(run_query.load_through) and query.after_action == [] and
+        query.authorize_results == [] and captured.before_notifications == [] and
+        query.before_action == [] and query.around_transaction == [] and
+        query.before_transaction == [] and query.after_transaction == [] and
+        captured.count in [nil, {:ok, nil}] and query.page in [nil, false] and
+        !query.action.transaction? and
+        is_nil(Ash.Resource.Info.multitenancy_strategy(query.resource)) and
+        !Ash.Resource.Info.temporal?(query.resource) and
+        !Helpers.runtime_types?(query, true) and !loadable_attributes?(query) and
+        is_nil(opts[:initial_data]) and !opts[:return_query?] and !opts[:lazy?]
+
+    if fused? do
+      literals =
+        Enum.reject(literals, &match?({{:__ash_fields_are_visible__, _}, nil, true}, &1))
+
+      field_policies? =
+        Enum.any?(
+          captured.calculations_in_query ++ captured.calculations_at_runtime,
+          &match?({:__ash_fields_are_visible__, _}, &1.name)
+        )
+
+      {:fused,
+       %{
+         query: set_phase(query, :executing),
+         run_query: run_query,
+         keysets?: keysets?(query),
+         literals: literals,
+         runtime: runtime,
+         calculations_in_query: if(runtime == [], do: [], else: captured.calculations_in_query),
+         restrict?:
+           field_policies? and
+             (runtime != [] or literals_or_rows_decide_fields?(captured, literals)),
+         deselect_forbidden: request_decided_fields(captured.calculations_in_query)
+       }}
+    else
+      :general
+    end
+  end
+
+  # Runs a read whose `finish_plan/1` is `{:fused, plan}`: its data layer query, then
+  # `finish_fused/2`, which is all a planned read does with the rows it fetches.
+  defp run_fused(data_layer_query, plan, query, notify_callback, opts) do
+    with {{:ok, rows}, _query} <-
+           run_query(
+             plan.query,
+             data_layer_query,
+             %{
+               actor: opts[:actor],
+               tenant: query.tenant,
+               authorize?: opts[:authorize?],
+               domain: query.domain
+             },
+             true
+           )
+           |> Helpers.rollback_if_in_transaction(query.resource, query),
+         {:ok, rows} <- finish_fused(plan, rows) do
+      {:finished, {:ok, rows}}
+    else
+      other ->
+        other
+        |> handle_failed_query(notify_callback, query)
+        |> run_after_transaction_hooks(query)
+    end
+  end
+
+  defp nothing_to_load_through?(nil), do: true
+
+  defp nothing_to_load_through?(load_through),
+    do: Enum.all?(load_through, fn {_kind, loads} -> loads == %{} end)
+
+  defp loadable_attributes?(query) do
+    query.resource
+    |> Ash.Resource.Info.attributes()
+    |> Enum.any?(fn %{name: name, type: type, constraints: constraints} ->
+      Ash.Type.can_load?(type, constraints) && (is_nil(query.select) || name in query.select)
+    end)
+  end
+
+  # Field policies the request alone decides, which reach the data layer only because a
+  # planned read binds their facts as parameters. Where one forbids its fields, the read
+  # deselects them as `Calculations.deselect_known_forbidden_fields/4` would.
+  defp request_decided_fields(calculations_in_query) do
+    for %{name: {:__ash_fields_are_visible__, fields} = name, opts: opts} <-
+          calculations_in_query,
+        Keyword.has_key?(opts, :expr),
+        Ash.Filter.list_refs(opts[:expr]) == [],
+        do: {name, fields}
+  end
+
+  @doc false
+  # The field policies of a captured read that only the request decides: `{expression, fields}`.
+  def request_decided_field_policies(captured) do
+    for %{name: {:__ash_fields_are_visible__, fields}, opts: opts} <-
+          captured.calculations_in_query,
+        Keyword.has_key?(opts, :expr),
+        Ash.Filter.list_refs(opts[:expr]) == [],
+        do: {opts[:expr], fields}
+  end
+
+  defp literals_or_rows_decide_fields?(captured, literals) do
+    literals != [] or
+      Enum.any?(
+        captured.calculations_in_query,
+        &match?({:__ash_fields_are_visible__, _}, &1.name)
+      )
+  end
+
+  @doc false
+  # Finishes rows of a read whose `finish_plan/1` is `{:fused, plan}`, as `finish_captured/2`
+  # would.
+  def finish_fused(plan, rows) do
+    with :ok <- validate_get(rows, plan.query.action, plan.query) do
+      rows = Helpers.select(rows, plan.query)
+
+      rows =
+        if plan.keysets? do
+          Ash.Page.Keyset.data_with_keyset(rows, plan.query.resource, plan.query.sort)
+        else
+          rows
+        end
+
+      rows = Enum.reduce(plan.literals, rows, &put_literal/2)
+
+      with {:ok, rows} <- run_fused_calculations(plan, rows) do
+        rows = Enum.reduce(plan.deselect_forbidden, rows, &deselect_forbidden/2)
+
+        if plan.restrict? do
+          {:ok, Helpers.restrict_field_access(rows, plan.run_query)}
+        else
+          {:ok, rows}
+        end
+      end
+    end
+  end
+
+  defp run_fused_calculations(%{runtime: []}, rows), do: {:ok, rows}
+
+  defp run_fused_calculations(plan, rows),
+    do:
+      Ash.Actions.Read.Calculations.run(
+        rows,
+        plan.run_query,
+        plan.runtime,
+        plan.calculations_in_query
+      )
+
+  @doc false
+  # A fused plan with `actor` in place of the one it was built with.
+  def rebind_fused_actor(%{runtime: []} = plan, _actor), do: plan
+
+  def rebind_fused_actor(plan, actor) do
+    %{
+      plan
+      | query: Ash.Query.set_context(plan.query, %{private: %{actor: actor}}),
+        run_query: Ash.Query.set_context(plan.run_query, %{private: %{actor: actor}}),
+        runtime: Enum.map(plan.runtime, &%{&1 | context: %{&1.context | actor: actor}}),
+        calculations_in_query:
+          Enum.map(plan.calculations_in_query, &%{&1 | context: %{&1.context | actor: actor}})
+    }
+  end
+
+  defp deselect_forbidden({name, fields}, rows) do
+    Enum.map(rows, fn row ->
+      if Map.get(row.calculations, name) == false do
+        Ash.Resource.put_metadata(
+          row,
+          :selected,
+          Ash.Resource.get_metadata(row, :selected) -- fields
+        )
+      else
+        row
+      end
+    end)
+  end
+
+  defp put_literal({_name, load, value}, rows) when not is_nil(load),
+    do: Enum.map(rows, &Map.put(&1, load, value))
+
+  defp put_literal({name, nil, value}, rows),
+    do:
+      Enum.map(rows, fn row -> %{row | calculations: Map.put(row.calculations, name, value)} end)
+
+  @doc false
+  # Finishes a read `Ash.Plan.Capture` captured, with rows `fetch` returns in place of
+  # its data layer query.
+  def finish_captured(captured, fetch) do
+    opts = Keyword.delete(captured.opts, :ash_plan_capture)
+
+    {query, stop?} = add_async_limiter(captured.query, captured.calculations_at_runtime, opts)
+
+    try do
+      query
+      |> maybe_in_transaction(opts, fn notify_callback ->
+        run_query_and_finish(
+          {:compiled, fetch},
+          query,
+          captured.calculations_at_runtime,
+          captured.calculations_in_query,
+          captured.before_notifications,
+          captured.count,
+          notify_callback,
+          opts
+        )
+      end)
+      |> finish_run(captured.run_query, captured.initial_query, captured.missing_pkeys?, opts)
+    after
+      if stop?, do: Agent.stop(query.context.private.async_limiter)
+    end
+  end
+
+  @doc false
+  # Runs a read's data layer query and what follows it inside `do_read/5`: `get?` checks,
+  # pagination extras, keysets, `authorize_results`, `after_action` hooks and notifications.
+  # `Ash.Plan` passes `{:compiled, run}`, a function that fetches the rows itself.
+  def run_query_and_finish(
+        data_layer_query,
+        query,
+        calculations_at_runtime,
+        calculations_in_query,
+        before_notifications,
+        count,
+        notify_callback,
+        opts
+      ) do
+    with {{:ok, results}, query} <-
+           run_query(
+             set_phase(query, :executing),
+             data_layer_query,
+             %{
+               actor: opts[:actor],
+               tenant: query.tenant,
+               authorize?: opts[:authorize?],
+               domain: query.domain
+             },
+             !Keyword.has_key?(opts, :initial_data)
+           )
+           |> Helpers.rollback_if_in_transaction(
+             query.resource,
+             query
+           ),
+         :ok <- validate_get(results, query.action, query),
+         {query, results} <- drop_pagination_extra(query, results, opts),
+         results <- add_keysets(query, results, query.sort),
+         {:ok, results} <- run_authorize_results(query, results),
+         {:ok, results, after_notifications} <- run_after_action(query, results),
+         {:ok, count} <- maybe_await(count, query.timeout) do
+      notify_callback.(query, before_notifications ++ after_notifications)
+
+      with {:ok, results} <- run_after_transaction_hooks({:ok, results}, query) do
+        {:ok, results, count, calculations_at_runtime, calculations_in_query, query}
+      end
+    else
+      other ->
+        other
+        |> handle_failed_query(notify_callback, query)
+        |> run_after_transaction_hooks(query)
+    end
+  end
 
   defp ensure_task_stopped(%Task{} = task, fun) do
     fun.()
@@ -1704,8 +2053,11 @@ defmodule Ash.Actions.Read do
     {query, false}
   end
 
+  # A read captured for `Ash.Plan` starts no limiter, so its plan holds no process of
+  # the build's: each compiled run starts its own in `finish_captured/2`.
   def add_async_limiter(query, calculations_at_runtime, opts) do
-    if Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
+    if !opts[:ash_plan_capture] &&
+         Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
          !Application.get_env(:ash, :disable_async?) do
       {:ok, limiter} =
         Ash.Actions.Read.AsyncLimiter.start_link(
@@ -3661,6 +4013,15 @@ defmodule Ash.Actions.Read do
   end
 
   defp add_keysets(original_query, data, sort) do
+    if keysets?(original_query) do
+      Ash.Page.Keyset.data_with_keyset(data, original_query.resource, sort)
+    else
+      data
+    end
+  end
+
+  # Whether a read's records get a keyset, as `add_keysets/3` decides.
+  defp keysets?(original_query) do
     pagination =
       if Application.get_env(:ash, :show_keysets_for_all_actions?, true) do
         action =
@@ -3678,11 +4039,7 @@ defmodule Ash.Actions.Read do
         end
       end
 
-    if pagination && !use_data_layer_keyset?(original_query, pagination) do
-      Ash.Page.Keyset.data_with_keyset(data, original_query.resource, sort)
-    else
-      data
-    end
+    !!pagination && !use_data_layer_keyset?(original_query, pagination)
   end
 
   # Drops the extra row fetched to determine `more?` and records `more?` on the
@@ -4896,6 +5253,14 @@ defmodule Ash.Actions.Read do
     else
       {:ok, limited}
     end
+  end
+
+  defp run_query(query, {:compiled, fetch}, _context, load_attributes?) do
+    fetch.()
+    |> Helpers.rollback_if_in_transaction(query.resource, query)
+    |> Helpers.select(query)
+    |> Helpers.load_runtime_types(query, load_attributes?)
+    |> then(&{&1, query})
   end
 
   defp run_query(

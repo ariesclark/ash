@@ -6,6 +6,9 @@ defmodule Ash.Policy.Check.ActionType do
   @moduledoc "This check is true when the action type matches the provided type"
   use Ash.Policy.SimpleCheck
 
+  @impl true
+  def compile_dependencies(_opts), do: :constant
+
   import Crux.Expression, only: [b: 1]
 
   @impl true

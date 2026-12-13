@@ -515,6 +515,8 @@ defmodule Ash.Type.NewType do
         Keyword.merge(constraints || [], subtype_constraints || [])
       end
 
+      # A type that doesn't override `constraints/0` returns its subtype's, the same literal, so
+      # the comparison settles the common case without walking either list on every value.
       defp custom_constraint_keys do
         own = constraints()
         subtype = unquote(subtype_of).constraints()

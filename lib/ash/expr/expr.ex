@@ -245,12 +245,24 @@ defmodule Ash.Expr do
         end
 
       {:_actor, field} when is_atom(field) or is_binary(field) ->
-        Map.get(opts[:actor] || %{}, field)
-        |> raise_if_not_loaded!(opts[:actor], List.wrap(field))
+        case opts[:actor] do
+          %Ash.Plan.Actor{} = actor ->
+            Ash.Plan.Actor.get(actor, field)
+
+          actor ->
+            Map.get(actor || %{}, field)
+            |> raise_if_not_loaded!(actor, List.wrap(field))
+        end
 
       {:_actor, path} when is_list(path) ->
-        get_path(opts[:actor] || %{}, path)
-        |> raise_if_not_loaded!(opts[:actor], path)
+        case opts[:actor] do
+          %Ash.Plan.Actor{} = actor ->
+            Ash.Plan.Actor.get(actor, path)
+
+          actor ->
+            get_path(actor || %{}, path)
+            |> raise_if_not_loaded!(actor, path)
+        end
 
       :_tenant ->
         opts[:tenant]
@@ -276,9 +288,11 @@ defmodule Ash.Expr do
         end
 
       {:_context, fields} when is_list(fields) ->
+        Ash.Plan.Policy.record(:fields, {:context, fields})
         get_path(opts[:context], fields)
 
       {:_context, field} ->
+        Ash.Plan.Policy.record(:fields, {:context, [field]})
         Map.get(opts[:context], field)
 
       {:_ref, path, name} ->
@@ -1385,43 +1399,25 @@ defmodule Ash.Expr do
   defp overload_signatures(nil), do: []
 
   defp overload_signatures(name) do
-    for {declarer, signatures} <- Ash.Query.Operator.operator_overloads_by_type(name),
-        {match_types, value} <- signatures,
-        match_types != :any do
-      match_types = Ash.Query.Signatures.resolve_types(match_types)
+    :ash
+    |> Application.get_env(:known_types, [])
+    |> List.wrap()
+    |> Enum.uniq()
+    |> Enum.flat_map(fn type ->
+      Code.ensure_compiled!(type)
 
-      case value do
-        {cast_as_types, returns} when is_list(cast_as_types) ->
-          {match_types, Ash.Query.Signatures.resolve_types(cast_as_types),
-           Ash.Query.Signatures.resolve_return(returns), declarer,
-           declarer_positions(match_types, declarer)}
+      cond do
+        function_exported?(type, :__overload_signatures__, 1) ->
+          type.__overload_signatures__(name)
 
-        returns ->
-          {match_types, nil, Ash.Query.Signatures.resolve_return(returns), declarer,
-           declarer_positions(match_types, declarer)}
+        function_exported?(type, :operator_overloads, 0) ->
+          Ash.Query.Signatures.overloads(type, type.operator_overloads()[name])
+
+        true ->
+          []
       end
-    end
+    end)
   end
-
-  # The positions at which an overload's signature names the type that declares it,
-  # with the constraints it names there. See `overload_grounded?/3`.
-  defp declarer_positions(_match_types, nil), do: nil
-
-  defp declarer_positions(match_types, declarer) when is_list(match_types) do
-    declarer = Ash.Type.get_type(declarer)
-
-    positions =
-      match_types
-      |> Enum.with_index()
-      |> Enum.flat_map(fn
-        {{^declarer, constraints}, index} -> [{index, constraints}]
-        _ -> []
-      end)
-
-    {declarer, positions}
-  end
-
-  defp declarer_positions(_match_types, declarer), do: {declarer, []}
 
   defp resolve_signatures(signatures, values, value_types, known_result, generic_signature?) do
     value_count = length(values)
