@@ -27,6 +27,7 @@ defmodule Ash.Resource.Expressions do
 
   def __after_compile__(env, _bytecode) do
     resource = env.module
+    Ash.Policy.FieldPolicies.generate(resource, env)
 
     clauses =
       for %{name: name, calculation: {Ash.Resource.Calculation.Expression, opts}} <-

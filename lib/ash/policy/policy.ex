@@ -632,6 +632,35 @@ defmodule Ash.Policy.Policy do
     end
   end
 
+  @doc false
+  # The value of one check in a field policy's expression, as `fold_constants/2` gives it: the
+  # check is simplified first, as `simplify_checks/2` would, then folded with the request's facts.
+  # Used by the field policy deciders generated for each resource (see `Ash.Policy.FieldPolicies`).
+  @spec fold_check(Check.ref(), Authorizer.t()) :: {Expression.t(Check.ref()), Authorizer.t()}
+  def fold_check({check, _opts} = ref, %Authorizer{resource: resource} = authorizer) do
+    Code.ensure_loaded!(check)
+
+    expression =
+      if function_exported?(check, :simplify, 2) do
+        Ash.Policy.Check.simplify(check, ref, %{resource: resource})
+      else
+        ref
+      end
+
+    fold_constants(expression, authorizer)
+  end
+
+  @doc false
+  # What is left of a field policy's expression once the request's facts are folded in, simplified
+  # as `build_requirements_expression/2` does before the expression is solved.
+  @spec simplify_residual(Expression.t(Check.ref()), Ash.Resource.t()) ::
+          Expression.t(Check.ref())
+  def simplify_residual(expression, resource) do
+    expression
+    |> expand_invariants(%{resource: resource})
+    |> Expression.simplify()
+  end
+
   @spec fetch_or_strict_check_fact(
           Authorizer.t(),
           Check.t() | Check.ref()

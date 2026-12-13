@@ -1552,24 +1552,25 @@ defmodule Ash.Policy.Authorizer do
 
       pkey = Ash.Resource.Info.primary_key(query_or_changeset.resource)
 
+      resource = query_or_changeset.resource
+      field_policies = Ash.Policy.FieldPolicies.module(resource)
+
       accessing_fields
       # primary keys are always accessible
       |> Enum.reject(&(&1 in pkey))
-      |> Enum.group_by(fn field ->
-        Ash.Policy.Info.field_policies_for_field(query_or_changeset.resource, field)
-      end)
+      |> Enum.group_by(&field_policies.group/1)
       |> Enum.reduce(
         {query_or_changeset, authorizer},
-        fn {policies, fields}, {query_or_changeset, authorizer} ->
+        fn {group, fields}, {query_or_changeset, authorizer} ->
+          policies = Ash.Policy.Info.field_policies_for_field(resource, hd(fields))
+
           {expr, authorizer} =
-            case strict_check_result(
-                   %{
-                     authorizer
-                     | policies: policies
-                   }
+            case Ash.Policy.FieldPolicies.decide(
+                   resource,
+                   group,
+                   %{authorizer | policies: policies}
                    |> add_query_or_changeset(query_or_changeset),
-                   for_fields: fields,
-                   context_description: "selecting or loading fields"
+                   fields
                  ) do
               {:authorized, authorizer} ->
                 log_successful_policy_breakdown(authorizer)
@@ -1581,22 +1582,6 @@ defmodule Ash.Policy.Authorizer do
               {:filter, authorizer, filter} ->
                 log_successful_policy_breakdown(authorizer)
                 {filter, authorizer}
-
-              {:filter_and_continue, filter, _authorizer} ->
-                raise """
-                Was given a partial filter for a field policy for fields #{inspect(fields)}.
-
-                Filter: #{inspect(filter)}
-
-                Field policies must currently use only filter checks or simple checks.
-                """
-
-              {:continue, _} ->
-                raise """
-                Detected necessity for a runtime check for a field policy for fields #{inspect(fields)}.
-
-                Field policies must currently use only filter checks or simple checks.
-                """
             end
 
           # This is a hack that we need to clean up.
@@ -1793,7 +1778,8 @@ defmodule Ash.Policy.Authorizer do
     |> then(fn {or_filters, deferred} -> {Enum.reverse(or_filters), Enum.reverse(deferred)} end)
   end
 
-  defp resolve_auto_filter(check_module, check_opts, authorizer, direction) do
+  @doc false
+  def resolve_auto_filter(check_module, check_opts, authorizer, direction) do
     fetch =
       case direction do
         :positive ->
