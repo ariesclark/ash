@@ -40,7 +40,7 @@ defmodule Ash.Policy.FieldPolicies do
           expression =
             Map.get(expressions, policies) || Policy.static_expression(policies, resource, nil)
 
-          {root, nodes} = nodes(expression, id)
+          {root, nodes} = nodes(expression, resource, id)
 
           quote do
             def decide(unquote(id), authorizer), do: unquote(root)(authorizer)
@@ -65,13 +65,47 @@ defmodule Ash.Policy.FieldPolicies do
   # One function per node of the expression, so that a node reached from both sides of an
   # `and`/`or` is generated once. Each returns `{value, authorizer}`, where the value is a boolean
   # or what is left of the node's expression.
-  defp nodes(expression, id) do
-    {name, nodes, _counter} = node(expression, id, [], 0)
+  defp nodes(expression, resource, id) do
+    {name, nodes, _counter} = node(expression, {resource, id, true}, [], 0)
     {name, Enum.reverse(nodes)}
   end
 
-  defp node(expression, id, nodes, counter) do
-    name = :"group_#{id}_node_#{counter}"
+  # Each function is named for what it decides, so the generated code and stack traces read as the
+  # policy does.
+  defp name(id, counter, label) do
+    name = "#{id}.#{counter} #{label}"
+    String.to_atom(if byte_size(name) > 200, do: binary_part(name, 0, 197) <> "...", else: name)
+  end
+
+  defp label(value) when is_boolean(value), do: to_string(value)
+  defp label(b(_ and _)), do: "and"
+  defp label(b(_ or _)), do: "or"
+  defp label(b(not _)), do: "not"
+
+  defp label({check_module, check_opts}) do
+    Ash.Policy.Check.describe(check_module, check_opts)
+  rescue
+    _ -> inspect(check_module)
+  end
+
+  # A check's `simplify/2` depends only on the check and the resource, so it is applied here
+  # instead of for every request, when the check's module is compiled.
+  defp simplified({check_module, _opts} = check, resource) do
+    if match?({:module, _}, Code.ensure_compiled(check_module)) do
+      if function_exported?(check_module, :simplify, 2) do
+        {:ok, Ash.Policy.Check.simplify(check_module, check, %{resource: resource})}
+      else
+        {:ok, check}
+      end
+    else
+      :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp node(expression, {resource, id, simplify?} = group, nodes, counter) do
+    name = name(id, counter, label(expression))
     counter = counter + 1
 
     {body, nodes, counter} =
@@ -80,8 +114,8 @@ defmodule Ash.Policy.FieldPolicies do
           {quote(do: {unquote(value), var!(authorizer)}), nodes, counter}
 
         b(left and right) ->
-          {left, nodes, counter} = node(left, id, nodes, counter)
-          {right, nodes, counter} = node(right, id, nodes, counter)
+          {left, nodes, counter} = node(left, group, nodes, counter)
+          {right, nodes, counter} = node(right, group, nodes, counter)
 
           {quote do
              case unquote(left)(var!(authorizer)) do
@@ -101,8 +135,8 @@ defmodule Ash.Policy.FieldPolicies do
            end, nodes, counter}
 
         b(left or right) ->
-          {left, nodes, counter} = node(left, id, nodes, counter)
-          {right, nodes, counter} = node(right, id, nodes, counter)
+          {left, nodes, counter} = node(left, group, nodes, counter)
+          {right, nodes, counter} = node(right, group, nodes, counter)
 
           {quote do
              case unquote(left)(var!(authorizer)) do
@@ -122,7 +156,7 @@ defmodule Ash.Policy.FieldPolicies do
            end, nodes, counter}
 
         b(not inner) ->
-          {inner, nodes, counter} = node(inner, id, nodes, counter)
+          {inner, nodes, counter} = node(inner, group, nodes, counter)
 
           {quote do
              case unquote(inner)(var!(authorizer)) do
@@ -131,10 +165,23 @@ defmodule Ash.Policy.FieldPolicies do
              end
            end, nodes, counter}
 
+        check when is_variable(check) and not simplify? ->
+          {fold_fact(check), nodes, counter}
+
         check when is_variable(check) ->
-          {quote(
-             do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), var!(authorizer))
-           ), nodes, counter}
+          case simplified(check, resource) do
+            {:ok, ^check} ->
+              {fold_fact(check), nodes, counter}
+
+            {:ok, simplified} ->
+              {inner, nodes, counter} = node(simplified, {resource, id, false}, nodes, counter)
+              {quote(do: unquote(inner)(var!(authorizer))), nodes, counter}
+
+            :error ->
+              {quote(
+                 do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), var!(authorizer))
+               ), nodes, counter}
+          end
       end
 
     function =
@@ -143,6 +190,10 @@ defmodule Ash.Policy.FieldPolicies do
       end
 
     {name, [function | nodes], counter}
+  end
+
+  defp fold_fact(check) do
+    quote(do: Ash.Policy.Policy.fold_fact(unquote(Macro.escape(check)), var!(authorizer)))
   end
 
   @doc false
@@ -172,6 +223,12 @@ defmodule Ash.Policy.FieldPolicies do
   end
 
   defp simplify(value, _authorizer) when is_boolean(value), do: value
+
+  # A single check, or its negation, is already as simple as it gets, and has nothing to imply.
+  defp simplify(check, _authorizer) when is_variable(check), do: strict_unknowns(check)
+
+  defp simplify(b(not check) = residual, _authorizer) when is_variable(check),
+    do: strict_unknowns(residual)
 
   defp simplify(residual, authorizer) do
     residual

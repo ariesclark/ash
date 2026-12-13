@@ -651,6 +651,11 @@ defmodule Ash.Policy.Policy do
   end
 
   @doc false
+  # The value of a check that is already simplified, as `fold_constants/2` gives it.
+  @spec fold_fact(Check.ref(), Authorizer.t()) :: {Expression.t(Check.ref()), Authorizer.t()}
+  def fold_fact(ref, authorizer), do: fold_constants(ref, authorizer)
+
+  @doc false
   # What is left of a field policy's expression once the request's facts are folded in, simplified
   # as `build_requirements_expression/2` does before the expression is solved.
   @spec simplify_residual(Expression.t(Check.ref()), Ash.Resource.t()) ::
@@ -678,19 +683,11 @@ defmodule Ash.Policy.Policy do
   def fetch_or_strict_check_fact(authorizer, {Check.Static, opts}),
     do: {:ok, opts[:result], authorizer}
 
-  def fetch_or_strict_check_fact(authorizer, {check_module, opts}) do
-    authorizer.facts
-    |> Enum.find_value(fn
-      {{fact_mod, fact_opts}, result} when result != :unknown ->
-        if check_module == fact_mod &&
-             Keyword.drop(fact_opts, [:access_type, :ash_field_policy?]) ==
-               Keyword.drop(opts, [:access_type, :ash_field_policy?]) do
-          {:ok, result}
-        end
-
-      _ ->
-        nil
-    end)
+  def fetch_or_strict_check_fact(authorizer, {check_module, opts} = check) do
+    case Map.fetch(authorizer.facts, check) do
+      {:ok, result} when result != :unknown -> {:ok, result}
+      _ -> find_fact(authorizer.facts, check_module, opts)
+    end
     |> case do
       nil ->
         if Ash.Policy.Check.requires_original_data?(check_module, authorizer, opts) &&
@@ -727,6 +724,20 @@ defmodule Ash.Policy.Policy do
       {:ok, value} ->
         {:ok, value, authorizer}
     end
+  end
+
+  defp find_fact(facts, check_module, opts) do
+    Enum.find_value(facts, fn
+      {{fact_mod, fact_opts}, result} when result != :unknown ->
+        if check_module == fact_mod &&
+             Keyword.drop(fact_opts, [:access_type, :ash_field_policy?]) ==
+               Keyword.drop(opts, [:access_type, :ash_field_policy?]) do
+          {:ok, result}
+        end
+
+      _ ->
+        nil
+    end)
   end
 
   @spec missing_original_data?(authorizer :: Authorizer.t()) :: boolean()
