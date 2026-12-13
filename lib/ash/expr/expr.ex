@@ -67,6 +67,7 @@ defmodule Ash.Expr do
   def expr?({:_parent, _}), do: true
   def expr?({:_atomic_ref, _}), do: true
   def expr?({:_context, _}), do: true
+  def expr?(%Ash.Expr.Hole{}), do: true
 
   def expr?(value)
       when is_struct(value, Ash.Query.Not) or is_struct(value, Ash.Query.BooleanExpression) or
@@ -224,7 +225,21 @@ defmodule Ash.Expr do
         opts
       )
       when is_list(opts) do
+    holes? = opts[:holes] == true
+
     walk_template(template, fn
+      {:_actor, field} when holes? and not is_list(field) and field != :_primary_key ->
+        %Ash.Expr.Hole{input: {:actor, [field]}}
+
+      {:_actor, path} when holes? and is_list(path) ->
+        %Ash.Expr.Hole{input: {:actor, path}}
+
+      {:_arg, name} when holes? ->
+        %Ash.Expr.Hole{input: {:arg, name}}
+
+      {:_context, path} when holes? ->
+        %Ash.Expr.Hole{input: {:context, List.wrap(path)}}
+
       # Anchor relative-time expressions to a temporal query/changeset's `as_of`
       # (threaded via `context`). Idempotent with `add_calc_context_to_filter`'s
       # rewrite — once replaced with a DateTime there is no `now()` left to map.
