@@ -23,7 +23,7 @@ defmodule Ash.Resource.Expressions do
     :custom_aggregate
   ]
 
-  def module(resource), do: Module.concat([Ash.Generated, resource, Expressions])
+  def module(resource), do: Module.concat([Ash.Generated.Expressions, resource])
 
   def __after_compile__(env, _bytecode) do
     resource = env.module
