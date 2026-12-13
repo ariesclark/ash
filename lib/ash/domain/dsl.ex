@@ -202,5 +202,11 @@ defmodule Ash.Domain.Dsl do
 
   @moduledoc false
 
-  use Spark.Dsl.Extension, sections: @sections, verifiers: @verifiers, transformers: @transformers
+  @persisters [Ash.Domain.Transformers.PersistResources]
+
+  use Spark.Dsl.Extension,
+    sections: @sections,
+    verifiers: @verifiers,
+    transformers: @transformers,
+    persisters: @persisters
 end

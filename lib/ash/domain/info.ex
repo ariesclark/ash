@@ -14,9 +14,15 @@ defmodule Ash.Domain.Info do
   """
   @spec resources(Spark.Dsl.t() | Ash.Domain.t()) :: list(Ash.Resource.t())
   def resources(domain) do
-    domain
-    |> Extension.get_entities([:resources])
-    |> Enum.map(& &1.resource)
+    case Extension.get_persisted(domain, :resources) do
+      nil ->
+        domain
+        |> Extension.get_entities([:resources])
+        |> Enum.map(& &1.resource)
+
+      resources ->
+        resources
+    end
   end
 
   @doc """
