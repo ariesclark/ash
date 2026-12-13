@@ -619,7 +619,19 @@ defmodule Ash.Plan do
   # Reads what `planned/2` planned, for `Ash.Actions.Read`.
   def run_planned(%{compiled: compiled, variant: variant, inputs: inputs}) do
     with {:ok, records} <- run_variant(variant, compiled.resource, inputs) do
-      run_loads(records, compiled.loads, inputs.actor, inputs.subject)
+      load(records, compiled.loads, inputs.actor, inputs.subject)
+    end
+  end
+
+  @doc false
+  # Reads a planned load's related records for `source_values`, for `Ash.Actions.Read.Relationships`:
+  # with its plan, then its own planned loads.
+  def run_load(%{load: load, actor: actor}, source_values, parent) do
+    subject = load_subject(load, parent)
+    inputs = %{actor: actor, args: %{}, keys: source_values, subject: subject}
+
+    with {:ok, related} <- run_read(load.read, inputs) do
+      load(related, load.read.loads, actor, subject)
     end
   end
 
@@ -707,22 +719,28 @@ defmodule Ash.Plan do
     }
   end
 
-  defp run_loads(records, loads, actor, subject) do
-    Enum.reduce_while(loads, {:ok, records}, fn load, {:ok, records} ->
-      keys = Enum.map(records, &Map.get(&1, load.relationship.source_attribute))
-      load_subject = load_subject(load, subject)
-      inputs = %{actor: actor, args: %{}, keys: keys, subject: load_subject}
+  # Loads a planned read's planned loads onto `records` with Ash's own load step, each load's
+  # related query given with its plan.
+  defp load(records, [], _actor, _subject), do: {:ok, records}
 
-      related =
-        with {:ok, related} <- run_read(load.read, inputs) do
-          run_loads(related, load.read.loads, actor, load_subject)
-        end
+  defp load(records, loads, actor, subject) do
+    subject = subject || %Ash.Query{context: %{}}
 
-      case Relationships.attach(records, load.relationship, load.related_query, related) do
-        {:ok, records} -> {:cont, {:ok, records}}
-        {:error, error} -> {:halt, {:error, error}}
-      end
-    end)
+    load =
+      Enum.map(loads, fn load ->
+        related_query = load.related_query
+
+        private =
+          Map.put(related_query.context[:private] || %{}, :planned_load, %{
+            load: load,
+            actor: actor
+          })
+
+        {load.relationship.name,
+         %{related_query | context: Map.put(related_query.context, :private, private)}}
+      end)
+
+    Relationships.load(records, %{subject | load: load}, false, false)
   end
 
   defp uncompiled(compiled, inputs) do

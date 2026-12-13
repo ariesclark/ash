@@ -205,67 +205,75 @@ defmodule Ash.Actions.Read.Relationships do
   end
 
   defp with_related_queries(load, query, records, lazy?) do
-    Enum.map(load, fn {relationship_name, related_query} ->
-      lazy? = lazy? || related_query.context[:private][:lazy?]
+    Enum.map(load, fn
+      {relationship_name, %Ash.Query{context: %{private: %{planned_load: _}}} = related_query} ->
+        {Ash.Resource.Info.relationship(query.resource, relationship_name), related_query}
 
-      if lazy? && Ash.Resource.loaded?(records, relationship_name, lists: :any) do
-        relationship = Ash.Resource.Info.relationship(query.resource, relationship_name)
-
-        related_query =
-          case related_query do
-            [] -> Ash.Query.new(relationship.destination)
-            query -> query
-          end
-
-        domain = Ash.Domain.Info.related_domain(related_query, relationship, query.domain)
-
-        {read_action_name, arguments} =
-          case related_query do
-            %Ash.Query{action: %{name: name}, arguments: arguments} ->
-              arguments =
-                if name == relationship_read_action_name(relationship) do
-                  relationship_read_action_arguments(relationship, arguments)
-                else
-                  arguments
-                end
-
-              {name, arguments}
-
-            _ ->
-              read_action_name = relationship_read_action_name(relationship)
-
-              {read_action_name,
-               relationship_read_action_arguments(
-                 relationship,
-                 related_query_arguments(related_query)
-               )}
-          end
-
-        {relationship,
-         {:lazy,
-          related_query
-          |> Map.put(
-            :domain,
-            Ash.Domain.Info.related_domain(related_query, relationship, query.domain)
-          )
-          |> Ash.Query.set_tenant(query.tenant)
-          |> Ash.Query.set_context(%{
-            private: %{async_limiter: query.context[:private][:async_limiter]},
-            shared: query.context[:shared] || %{}
-          })
-          |> Ash.Query.set_context(Map.take(query.context, [:shared]))
-          |> Ash.Query.for_read(
-            read_action_name,
-            arguments,
-            domain: domain,
-            authorize?: query.context[:private][:authorize?],
-            actor: query.context[:private][:actor],
-            tracer: query.context[:private][:tracer]
-          )}}
-      else
-        related_query(relationship_name, records, related_query, query)
-      end
+      {relationship_name, related_query} ->
+        with_related_query(relationship_name, related_query, query, records, lazy?)
     end)
+  end
+
+  defp with_related_query(relationship_name, related_query, query, records, lazy?) do
+    lazy? = lazy? || related_query.context[:private][:lazy?]
+
+    if lazy? && Ash.Resource.loaded?(records, relationship_name, lists: :any) do
+      relationship = Ash.Resource.Info.relationship(query.resource, relationship_name)
+
+      related_query =
+        case related_query do
+          [] -> Ash.Query.new(relationship.destination)
+          query -> query
+        end
+
+      domain = Ash.Domain.Info.related_domain(related_query, relationship, query.domain)
+
+      {read_action_name, arguments} =
+        case related_query do
+          %Ash.Query{action: %{name: name}, arguments: arguments} ->
+            arguments =
+              if name == relationship_read_action_name(relationship) do
+                relationship_read_action_arguments(relationship, arguments)
+              else
+                arguments
+              end
+
+            {name, arguments}
+
+          _ ->
+            read_action_name = relationship_read_action_name(relationship)
+
+            {read_action_name,
+             relationship_read_action_arguments(
+               relationship,
+               related_query_arguments(related_query)
+             )}
+        end
+
+      {relationship,
+       {:lazy,
+        related_query
+        |> Map.put(
+          :domain,
+          Ash.Domain.Info.related_domain(related_query, relationship, query.domain)
+        )
+        |> Ash.Query.set_tenant(query.tenant)
+        |> Ash.Query.set_context(%{
+          private: %{async_limiter: query.context[:private][:async_limiter]},
+          shared: query.context[:shared] || %{}
+        })
+        |> Ash.Query.set_context(Map.take(query.context, [:shared]))
+        |> Ash.Query.for_read(
+          read_action_name,
+          arguments,
+          domain: domain,
+          authorize?: query.context[:private][:authorize?],
+          actor: query.context[:private][:actor],
+          tracer: query.context[:private][:tracer]
+        )}}
+    else
+      related_query(relationship_name, records, related_query, query)
+    end
   end
 
   @doc false
@@ -725,6 +733,27 @@ defmodule Ash.Actions.Read.Relationships do
       Map.get(relationship, :limit) -> relationship.limit
       true -> nil
     end
+  end
+
+  # A load `Ash.Plan` planned reads the related records for the records' source values with
+  # its plan.
+  defp do_fetch_related_records(
+         query,
+         records,
+         relationship,
+         %{context: %{private: %{planned_load: planned_load}}} = related_query,
+         last?
+       ) do
+    source_values = Enum.map(records, &Map.get(&1, relationship.source_attribute))
+
+    Ash.Actions.Read.AsyncLimiter.async_or_inline(
+      related_query,
+      Ash.Context.to_opts(related_query.context),
+      last?,
+      fn ->
+        {relationship, related_query, Ash.Plan.run_load(planned_load, source_values, query)}
+      end
+    )
   end
 
   defp do_fetch_related_records(
