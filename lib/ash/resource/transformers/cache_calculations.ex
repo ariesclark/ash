@@ -13,6 +13,26 @@ defmodule Ash.Resource.Transformers.CacheCalculations do
   def after?(_), do: true
 
   def transform(dsl_state) do
+    expressions = Ash.Resource.Expressions.module(Transformer.get_persisted(dsl_state, :module))
+
+    dsl_state =
+      dsl_state
+      |> Ash.Resource.Info.calculations()
+      |> Enum.reduce(dsl_state, fn
+        %{calculation: {Ash.Resource.Calculation.Expression, opts}} = calc, dsl_state ->
+          calc = %{
+            calc
+            | calculation:
+                {Ash.Resource.Calculation.Expression,
+                 Keyword.put(opts, :resolved, {expressions, calc.name})}
+          }
+
+          Transformer.replace_entity(dsl_state, [:calculations], calc, &(&1.name == calc.name))
+
+        _calc, dsl_state ->
+          dsl_state
+      end)
+
     calculations =
       Ash.Resource.Info.calculations(dsl_state)
 

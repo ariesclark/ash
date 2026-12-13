@@ -183,6 +183,8 @@ defmodule Ash.Resource do
   @impl Spark.Dsl
   def handle_before_compile(_opts) do
     quote do
+      @after_compile Ash.Resource.Expressions
+
       require Ash.Schema
 
       Ash.Schema.define_schema()

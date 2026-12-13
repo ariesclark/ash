@@ -531,6 +531,24 @@ defmodule Ash.Expr do
     end
   end
 
+  def walk_template(
+        %Ash.Query.Function.Fragment{arguments: arguments, extra: %{original: original} = extra} =
+          fragment,
+        mapper
+      ) do
+    case mapper.(fragment) do
+      ^fragment ->
+        %{
+          fragment
+          | arguments: Enum.map(arguments, &walk_template(&1, mapper)),
+            extra: %{extra | original: walk_template(original, mapper)}
+        }
+
+      other ->
+        walk_template(other, mapper)
+    end
+  end
+
   def walk_template(%{__predicate__?: _, arguments: arguments} = func, mapper) do
     case mapper.(func) do
       ^func ->

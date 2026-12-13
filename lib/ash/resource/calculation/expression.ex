@@ -6,7 +6,22 @@ defmodule Ash.Resource.Calculation.Expression do
   @moduledoc false
   use Ash.Resource.Calculation
 
+  def init(opts), do: {:ok, resolve(opts)}
+
+  @doc false
+  def resolve(opts) do
+    case opts[:resolved] do
+      nil ->
+        opts
+
+      {module, name} ->
+        opts |> Keyword.delete(:resolved) |> Keyword.put(:expr, module.calculation(name))
+    end
+  end
+
   def expression(opts, context) do
+    opts = resolve(opts)
+
     expr =
       Ash.Expr.fill_template(
         opts[:expr],
@@ -42,6 +57,8 @@ defmodule Ash.Resource.Calculation.Expression do
   def calculate([], _, _), do: []
 
   def calculate([%resource{} | _] = records, opts, context) do
+    opts = resolve(opts)
+
     fill_opts = [
       actor: context.actor,
       tenant: context.tenant,
@@ -105,6 +122,8 @@ defmodule Ash.Resource.Calculation.Expression do
   end
 
   def load(query, opts, context) do
+    opts = resolve(opts)
+
     expr =
       Ash.Expr.fill_template(
         opts[:expr],
