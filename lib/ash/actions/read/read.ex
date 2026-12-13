@@ -293,6 +293,63 @@ defmodule Ash.Actions.Read do
     end
   end
 
+  @doc false
+  # A read planned as far as its data layer query, without running it, for `Ash.Plan` to build
+  # from: `{:ok, captured}`, or `{:error, reason}` for a read whose plan leaves work to the
+  # request (hooks, a count, initial data).
+  def capture(query, action, opts) do
+    query = Ash.Query.new(query)
+    domain = query.domain || opts[:domain] || Ash.Resource.Info.domain(query.resource)
+    {query, opts} = Ash.Actions.Helpers.set_context_and_get_opts(domain, query, opts)
+    query = %{Helpers.apply_opts_load(query, opts) | domain: domain}
+    action = get_action(query.resource, action || query.action)
+
+    with %{valid?: true, around_transaction: []} <- query,
+         {:ok, plan} <- plan(query, action, opts),
+         {:ok, _authorized, _pre_authorization,
+          {:prepared,
+           {:ok,
+            %{
+              before_action: {_, before_notifications},
+              statement: {:ok, statement_query, data_layer_query}
+            } = prepared}}} <- plan.authorized,
+         false <- hooks?(plan.query),
+         false <- counts?(statement_query) do
+      {:ok,
+       %{
+         run_query: plan.query,
+         initial_query: plan.initial_query,
+         missing_pkeys?: plan.missing_pkeys?,
+         query: statement_query,
+         data_layer_query: data_layer_query,
+         calculations_at_runtime: prepared.calculations_at_runtime,
+         calculations_in_query: prepared.calculations_in_query,
+         before_notifications: before_notifications,
+         count: {:ok, nil},
+         opts: Keyword.put(plan.opts, :ash_run_query, plan.query)
+       }}
+    else
+      true -> {:error, :hooks_or_count}
+      {:error, error} -> {:error, error}
+      _ -> {:error, :unsupported}
+    end
+  end
+
+  defp hooks?(query) do
+    query.before_action != [] or query.around_transaction != [] or
+      query.before_transaction != [] or query.after_transaction != []
+  end
+
+  # Whether running a read takes a count, as `fetch_count/5` would.
+  defp counts?(%{context: %{full_count: full_count}}) when not is_nil(full_count), do: true
+  defp counts?(%{action: %{manual: {_, _}}}), do: false
+
+  defp counts?(%{action: action, page: page}) do
+    !!(action.pagination && page &&
+         (page[:count] == true ||
+            (page[:count] != false and action.pagination.countable == :by_default)))
+  end
+
   defp do_run_unplanned(query, action, opts) do
     case plan(query, action, opts) do
       {:ok, plan} -> run_plan(plan)
@@ -557,16 +614,7 @@ defmodule Ash.Actions.Read do
               opts
             )
           else
-            opts =
-              if opts[:ash_plan_capture] do
-                Keyword.put(opts, :ash_plan_capture, %{
-                  run_query: query,
-                  initial_query: initial_query,
-                  missing_pkeys?: missing_pkeys?
-                })
-              else
-                Keyword.put(opts, :ash_run_query, query)
-              end
+            opts = Keyword.put(opts, :ash_run_query, query)
 
             do_read(
               query,
@@ -852,8 +900,6 @@ defmodule Ash.Actions.Read do
                   before_notifications: before_notifications,
                   count: count
                 }
-
-                Ash.Plan.Capture.capture(opts, captured)
 
                 case finish_plan(
                        Map.merge(captured, %{opts: opts, run_query: opts[:ash_run_query]})
@@ -1285,7 +1331,7 @@ defmodule Ash.Actions.Read do
   # Finishes a read `Ash.Plan.Capture` captured, with rows `fetch` returns in place of
   # its data layer query.
   def finish_captured(captured, fetch) do
-    opts = Keyword.delete(captured.opts, :ash_plan_capture)
+    opts = captured.opts
 
     {query, stop?} = add_async_limiter(captured.query, captured.calculations_at_runtime, opts)
 
@@ -2053,11 +2099,8 @@ defmodule Ash.Actions.Read do
     {query, false}
   end
 
-  # A read captured for `Ash.Plan` starts no limiter, so its plan holds no process of
-  # the build's: each compiled run starts its own in `finish_captured/2`.
   def add_async_limiter(query, calculations_at_runtime, opts) do
-    if !opts[:ash_plan_capture] &&
-         Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
+    if Enum.count_until(calculations_at_runtime, 2) + Enum.count_until(query.load, 2) >= 2 &&
          !Application.get_env(:ash, :disable_async?) do
       {:ok, limiter} =
         Ash.Actions.Read.AsyncLimiter.start_link(
