@@ -23,37 +23,66 @@ defmodule Ash.Policy.FieldPolicies do
       |> Kernel.||(%{})
       |> Enum.group_by(fn {_field, policies} -> policies end, fn {field, _} -> field end)
       |> Enum.sort_by(fn {_policies, fields} -> Enum.sort(fields) end)
-      |> Enum.with_index()
 
     if groups != [] do
+      module = module(resource)
       expressions = Ash.Policy.Info.field_policy_expressions(resource)
 
+      # Groups whose policies come to the same expression share a module.
+      groups =
+        groups
+        |> Enum.group_by(fn {policies, _fields} ->
+          Map.get(expressions, policies) || Policy.static_expression(policies, resource, nil)
+        end)
+        |> Enum.map(fn {expression, [{policies, _} | _] = groups} ->
+          {expression, policies, Enum.flat_map(groups, fn {_, fields} -> fields end)}
+        end)
+        |> Enum.sort_by(fn {_expression, _policies, fields} -> Enum.sort(fields) end)
+
+      {group_modules, state} =
+        Enum.map_reduce(
+          groups,
+          %{checks: %{}, check_names: MapSet.new(), modules: MapSet.new()},
+          fn
+            {expression, policies, fields}, state ->
+              {group_module, state} = group_module(module, policies, fields, state)
+
+              state =
+                Map.merge(state, %{
+                  resource: resource,
+                  parent: module,
+                  names: MapSet.new(),
+                  nodes: []
+                })
+
+              {root, state} = node(expression, true, state)
+
+              Module.create(
+                group_module,
+                quote do
+                  @moduledoc false
+                  def decide(var!(authorizer)), do: unquote(call(root))
+                  unquote_splicing(Enum.reverse(state.nodes))
+                end,
+                Macro.Env.location(env)
+              )
+
+              {{group_module, fields}, state}
+          end
+        )
+
       group_clauses =
-        for {{_policies, fields}, id} <- groups, field <- Enum.sort(fields) do
+        for {group_module, fields} <- group_modules, field <- Enum.sort(fields) do
           quote do
-            def group(unquote(field)), do: unquote(id)
+            def group(unquote(field)), do: unquote(group_module)
           end
         end
-
-      {decide_clauses, state} =
-        Enum.map_reduce(groups, %{checks: %{}}, fn {{policies, _fields}, id}, state ->
-          expression =
-            Map.get(expressions, policies) || Policy.static_expression(policies, resource, nil)
-
-          state = Map.merge(state, %{resource: resource, group: id, nodes: [], counter: 0})
-          {root, state} = node(expression, true, state)
-
-          {quote do
-             def decide(unquote(id), authorizer), do: unquote(root)(authorizer)
-             unquote_splicing(Enum.reverse(state.nodes))
-           end, state}
-        end)
 
       slots = Enum.sort_by(state.checks, fn {_check, {slot, _name}} -> slot end)
       checks = Enum.map(slots, fn {check, _slot} -> check end)
 
       Module.create(
-        module(resource),
+        module,
         quote do
           @moduledoc false
           unquote_splicing(group_clauses)
@@ -64,8 +93,6 @@ defmodule Ash.Policy.FieldPolicies do
           def checks, do: unquote(Macro.escape(List.to_tuple(checks)))
           def results, do: unquote(Macro.escape(:erlang.make_tuple(length(checks), :unset)))
 
-          def decide(nil, authorizer), do: {false, authorizer}
-          unquote_splicing(decide_clauses)
           unquote_splicing(Enum.map(slots, &slot_function/1))
 
           defp result(:unknown, slot, authorizer), do: {elem(checks(), slot), authorizer}
@@ -76,8 +103,41 @@ defmodule Ash.Policy.FieldPolicies do
     end
   end
 
-  # One function per node of the expression. Each returns `{value, authorizer}`, where the value
-  # is a boolean or what is left of the node's expression.
+  # Each group of fields is its own module, named for its policies' descriptions, or else for
+  # its fields: `...User.FieldPolicies.EmailPhoneNumberAnd10More`.
+  defp group_module(module, policies, fields, state) do
+    base =
+      case Enum.map(policies, & &1.description) |> Enum.reject(&is_nil/1) do
+        [] ->
+          case Enum.sort(fields) do
+            [field] -> to_string(field)
+            [first, second] -> "#{first}_#{second}"
+            [first, second | rest] -> "#{first}_#{second}_and_#{length(rest)}_more"
+          end
+
+        descriptions ->
+          Enum.join(descriptions, "_")
+      end
+      # A module name is an atom, which holds at most 255 characters: room is left for the dot, a
+      # `Check` prefix and a number that keeps it unique.
+      |> identifier(255 - byte_size(Atom.to_string(module)) - 10)
+      |> Macro.camelize()
+
+    {name, modules} = unique(state.modules, base, "")
+    {Module.concat(module, name), %{state | modules: modules}}
+  end
+
+  # Calls a node: a node of the group's own module, or a check of the resource's module.
+  defp call({:local, name}), do: quote(do: unquote(name)(var!(authorizer)))
+
+  defp call({:remote, module, name}),
+    do: quote(do: unquote(module).unquote(name)(var!(authorizer)))
+
+  defp label({:local, name}), do: to_string(name)
+  defp label({:remote, _module, name}), do: to_string(name)
+
+  # One function per node of the expression, named for what it decides. Each returns
+  # `{value, authorizer}`, where the value is a boolean or what is left of the node's expression.
   defp node(check, simplify?, state) when is_variable(check) do
     with true <- simplify?,
          {:ok, simplified} when simplified != check <- simplified(check, state.resource) do
@@ -88,106 +148,119 @@ defmodule Ash.Policy.FieldPolicies do
     end
   end
 
-  defp node(expression, _simplify?, state) do
-    name = name("#{state.group}.#{state.counter}", label(expression))
-    state = %{state | counter: state.counter + 1}
+  defp node(value, _simplify?, state) when is_boolean(value) do
+    define(state, to_string(value), quote(do: {unquote(value), var!(authorizer)}))
+  end
 
-    {body, state} =
-      case expression do
-        value when is_boolean(value) ->
-          {quote(do: {unquote(value), var!(authorizer)}), state}
+  defp node(b(left and right), _simplify?, state) do
+    {left, state} = node(left, true, state)
+    {right, state} = node(right, true, state)
 
-        b(left and right) ->
-          {left, state} = node(left, true, state)
-          {right, state} = node(right, true, state)
+    define(
+      state,
+      "#{label(left)}_and_#{label(right)}",
+      quote do
+        case unquote(call(left)) do
+          {false, authorizer} ->
+            {false, authorizer}
 
-          {quote do
-             case unquote(left)(var!(authorizer)) do
-               {false, authorizer} ->
-                 {false, authorizer}
+          {true, var!(authorizer)} ->
+            unquote(call(right))
 
-               {true, authorizer} ->
-                 unquote(right)(authorizer)
-
-               {left, authorizer} ->
-                 case unquote(right)(authorizer) do
-                   {false, authorizer} -> {false, authorizer}
-                   {true, authorizer} -> {left, authorizer}
-                   {right, authorizer} -> {{:and, left, right}, authorizer}
-                 end
-             end
-           end, state}
-
-        b(left or right) ->
-          {left, state} = node(left, true, state)
-          {right, state} = node(right, true, state)
-
-          {quote do
-             case unquote(left)(var!(authorizer)) do
-               {true, authorizer} ->
-                 {true, authorizer}
-
-               {false, authorizer} ->
-                 unquote(right)(authorizer)
-
-               {left, authorizer} ->
-                 case unquote(right)(authorizer) do
-                   {true, authorizer} -> {true, authorizer}
-                   {false, authorizer} -> {left, authorizer}
-                   {right, authorizer} -> {{:or, left, right}, authorizer}
-                 end
-             end
-           end, state}
-
-        b(not inner) ->
-          {inner, state} = node(inner, true, state)
-
-          {quote do
-             case unquote(inner)(var!(authorizer)) do
-               {value, authorizer} when is_boolean(value) -> {not value, authorizer}
-               {inner, authorizer} -> {{:not, inner}, authorizer}
-             end
-           end, state}
+          {left, var!(authorizer)} ->
+            case unquote(call(right)) do
+              {false, authorizer} -> {false, authorizer}
+              {true, authorizer} -> {left, authorizer}
+              {right, authorizer} -> {{:and, left, right}, authorizer}
+            end
+        end
       end
+    )
+  end
+
+  defp node(b(left or right), _simplify?, state) do
+    {left, state} = node(left, true, state)
+    {right, state} = node(right, true, state)
+
+    define(
+      state,
+      "#{label(left)}_or_#{label(right)}",
+      quote do
+        case unquote(call(left)) do
+          {true, authorizer} ->
+            {true, authorizer}
+
+          {false, var!(authorizer)} ->
+            unquote(call(right))
+
+          {left, var!(authorizer)} ->
+            case unquote(call(right)) do
+              {true, authorizer} -> {true, authorizer}
+              {false, authorizer} -> {left, authorizer}
+              {right, authorizer} -> {{:or, left, right}, authorizer}
+            end
+        end
+      end
+    )
+  end
+
+  defp node(b(not inner), _simplify?, state) do
+    {inner, state} = node(inner, true, state)
+
+    define(
+      state,
+      "not_#{label(inner)}",
+      quote do
+        case unquote(call(inner)) do
+          {value, authorizer} when is_boolean(value) -> {not value, authorizer}
+          {inner, authorizer} -> {{:not, inner}, authorizer}
+        end
+      end
+    )
+  end
+
+  defp define(state, text, body) do
+    {name, names} = unique(state.names, identifier(text), "_")
 
     function =
       quote do
-        defp unquote(name)(var!(authorizer)), do: unquote(body)
+        defp unquote(String.to_atom(name))(var!(authorizer)), do: unquote(body)
       end
 
-    {name, %{state | nodes: [function | state.nodes]}}
+    {{:local, String.to_atom(name)}, %{state | names: names, nodes: [function | state.nodes]}}
   end
 
   # A check whose module isn't compiled yet is simplified when it runs.
   defp fallback(check, state) do
-    name = name("#{state.group}.#{state.counter}", label(check))
-
-    function =
-      quote do
-        defp unquote(name)(authorizer),
-          do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), authorizer)
-      end
-
-    {name, %{state | counter: state.counter + 1, nodes: [function | state.nodes]}}
+    define(
+      state,
+      check_label(check),
+      quote(do: Ash.Policy.Policy.fold_check(unquote(Macro.escape(check)), var!(authorizer)))
+    )
   end
 
-  # Each check gets a slot, and a function that runs it at most once per request: the first node
-  # to need it calls its `strict_check/3` and keeps the result in the slot for the others.
+  # Each check gets a slot, and a function in the resource's module that runs it at most once per
+  # request: the first node to need it calls its `strict_check/3` and keeps the result in the slot
+  # for the others.
   defp slot(check, state) do
     case state.checks do
       %{^check => {_slot, name}} ->
-        {name, state}
+        {{:remote, state.parent, name}, state}
 
       checks ->
         slot = map_size(checks)
-        name = name("check #{slot}", label(check))
-        {name, %{state | checks: Map.put(checks, check, {slot, name})}}
+        {name, check_names} = unique(state.check_names, identifier(check_label(check)), "_")
+        name = String.to_atom(name)
+
+        {{:remote, state.parent, name},
+         %{state | checks: Map.put(checks, check, {slot, name}), check_names: check_names}}
     end
   end
 
   defp slot_function({{check_module, check_opts}, {slot, name}}) do
     quote do
-      defp unquote(name)(authorizer) do
+      @doc false
+      def unquote(name)(authorizer) do
         case elem(authorizer.check_results, unquote(slot)) do
           :unset ->
             value =
@@ -207,6 +280,68 @@ defmodule Ash.Policy.FieldPolicies do
         end
       end
     end
+  end
+
+  defp unique(taken, base, separator) do
+    name =
+      Stream.iterate(1, &(&1 + 1))
+      |> Stream.map(fn
+        1 -> base
+        n -> "#{base}#{separator}#{n}"
+      end)
+      |> Enum.find(&(not MapSet.member?(taken, &1)))
+
+    {name, MapSet.put(taken, name)}
+  end
+
+  @reserved ~w(and or not in when fn do end catch rescue after else true false nil)
+
+  defp identifier(text, max_length \\ 60) do
+    words =
+      text
+      |> String.split(~r/[^A-Za-z0-9]+/, trim: true)
+      |> Enum.flat_map(&String.split(Macro.underscore(&1), "_", trim: true))
+
+    identifier =
+      Enum.reduce_while(words, "", fn
+        word, "" ->
+          {:cont, binary_part(word, 0, min(byte_size(word), max(max_length, 1)))}
+
+        word, acc when byte_size(acc) + byte_size(word) < min(max_length, 60) ->
+          {:cont, acc <> "_" <> word}
+
+        _word, acc ->
+          {:halt, acc}
+      end)
+
+    cond do
+      identifier == "" -> "check"
+      identifier =~ ~r/^[0-9]/ -> "check_" <> identifier
+      identifier in @reserved -> "check_" <> identifier
+      true -> identifier
+    end
+  end
+
+  defp check_label({check_module, check_opts}) do
+    Ash.Policy.Check.describe(check_module, check_opts)
+  rescue
+    _ -> inspect(check_module)
+  end
+
+  # A check's `simplify/2` depends only on the check and the resource, so it is applied here
+  # instead of for every request, when the check's module is compiled.
+  defp simplified({check_module, _opts} = check, resource) do
+    if match?({:module, _}, Code.ensure_compiled(check_module)) do
+      if function_exported?(check_module, :simplify, 2) do
+        {:ok, Ash.Policy.Check.simplify(check_module, check, %{resource: resource})}
+      else
+        {:ok, check}
+      end
+    else
+      :error
+    end
+  rescue
+    _ -> :error
   end
 
   @doc false
@@ -235,40 +370,6 @@ defmodule Ash.Policy.FieldPolicies do
     end
   end
 
-  # Each function is named for what it decides, so the generated code and stack traces read as the
-  # policy does.
-  defp name(prefix, label) do
-    name = "#{prefix} #{label}"
-    String.to_atom(if byte_size(name) > 200, do: binary_part(name, 0, 197) <> "...", else: name)
-  end
-
-  defp label(value) when is_boolean(value), do: to_string(value)
-  defp label(b(_ and _)), do: "and"
-  defp label(b(_ or _)), do: "or"
-  defp label(b(not _)), do: "not"
-
-  defp label({check_module, check_opts}) do
-    Ash.Policy.Check.describe(check_module, check_opts)
-  rescue
-    _ -> inspect(check_module)
-  end
-
-  # A check's `simplify/2` depends only on the check and the resource, so it is applied here
-  # instead of for every request, when the check's module is compiled.
-  defp simplified({check_module, _opts} = check, resource) do
-    if match?({:module, _}, Code.ensure_compiled(check_module)) do
-      if function_exported?(check_module, :simplify, 2) do
-        {:ok, Ash.Policy.Check.simplify(check_module, check, %{resource: resource})}
-      else
-        {:ok, check}
-      end
-    else
-      :error
-    end
-  rescue
-    _ -> :error
-  end
-
   @doc false
   # Decides one group of fields: `{:authorized, authorizer}`, `{:filter, authorizer, filter}`, or
   # `{:error, error}` when the fields can't be shown.
@@ -281,7 +382,7 @@ defmodule Ash.Policy.FieldPolicies do
         check_results: authorizer.check_results || module.results()
     }
 
-    {value, authorizer} = module.decide(group, authorizer)
+    {value, authorizer} = if group, do: group.decide(authorizer), else: {false, authorizer}
     authorizer = with_logged_facts(authorizer, module)
 
     case simplify(value, authorizer) do
